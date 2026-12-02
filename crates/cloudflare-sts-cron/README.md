@@ -195,6 +195,15 @@ A turn that dies mid-swap leaves a record the next one reconciles. Where the
 record can't say what happened, the rotator changes nothing and says so: both
 tokens are valid, so the broker keeps serving either way.
 
+The record also holds the secret it is about. Everything else in it is said in
+terms of one secret — "the token the broker holds" means the token *that*
+secret holds — so pointing the settings at another makes the rest meaningless.
+The rotator can't notice by looking, a Secrets Store value not being readable,
+so it compares against what it wrote down: a turn whose `target` names a
+different secret changes nothing and logs `rotation.retargeted`. Move the
+broker to another secret deliberately and you have to clear the rotator's
+state, so it works out from the names which token the new one holds.
+
 ## What it logs
 
 Every line is JSON, with `event` naming what happened.
@@ -204,6 +213,7 @@ Every line is JSON, with `event` naming what happened.
 | `rotation.done` | The turn finished, with `outstanding` saying what the record still holds: `nothing`, or some of a swap in flight, a copy being made, and tokens draining. A turn that swapped finishes with the swap outstanding, so this is what says whether the rotator is between swaps — the event alone doesn't. |
 | `rotation.failed` | The turn didn't, with `message`. Nothing was left broken. |
 | `rotation.unidentified` | Which token is the broker's can't be told. Nothing was touched; the message carries the prefix to rename to. |
+| `rotation.retargeted` | The settings name a different secret than the record is about. Nothing was touched. |
 | `rotation.adopted` | A token the rotator has taken responsibility for — the broker's, found by name, or a stray it made earlier. |
 | `rotation.started` | A swap is beginning. |
 | `rotation.swapped` | The copy is in the secret. |

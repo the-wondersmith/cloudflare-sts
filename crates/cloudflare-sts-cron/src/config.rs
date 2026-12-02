@@ -17,7 +17,7 @@
 //! Being deployed at all is the opt-in, so there is no `enabled` flag: the
 //! Terraform module creates this Worker only when `token_rotation.enabled`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use worker::{Env, Error, ObjectNamespace, SecretStore};
 
 /// The account the tokens live in.
@@ -206,7 +206,7 @@ impl Rotation {
 /// There is no token ID here. Which token is the broker's is settled by its
 /// name — see [`rotate`](crate::rotate) — so a setting that named the wrong
 /// token can't exist to be mistyped.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub store_id: String,

@@ -50,7 +50,7 @@ use worker::{Date, Storage};
 
 use crate::{
     cloudflare::{Api, upstream},
-    config::{MARGIN_MS, Rotation},
+    config::{MARGIN_MS, Rotation, Target},
     secrets::NotWritten,
 };
 
@@ -118,6 +118,18 @@ pub struct State {
     /// and nothing anywhere that knew to collect it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     creating: Option<Creating>,
+    /// The secret the record is about.
+    ///
+    /// Everything else here is said in terms of one secret: which token the
+    /// broker holds is which token *that* secret holds. Point the settings at
+    /// another and none of it carries over, and the rotator can't notice by
+    /// looking — a Secrets Store secret's value isn't readable, which is why
+    /// the handover is inferred from `last_used_on` rather than read off.
+    ///
+    /// `None` only in a record written before this was kept, which can't be
+    /// compared against and is adopted as-is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<Target>,
 }
 
 impl State {
@@ -255,6 +267,28 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
     let overlap = (rotation.overlap / 1000) as i64;
     let prefix = broker_prefix(&rotation.issuer);
 
+    // The record is about one secret, and the settings now name another. The
+    // token it remembers is the one the *old* secret held, so rolling it would
+    // write a copy of that token — carrying that token's permissions — into
+    // the new secret, over whatever the broker was actually given. Nothing
+    // here can tell the difference by looking: a Secrets Store secret's value
+    // is not readable, which is the whole reason the handover is inferred
+    // rather than read off. So it stops, as it does whenever it would have to
+    // guess which token is the broker's.
+    if retargeted(&state, &rotation.target) {
+        error!(
+            event = "rotation.retargeted",
+            store_id = %rotation.target.store_id,
+            secret = %rotation.target.name,
+            message = "`rotation.target` names a different secret than the one the rotator's \
+                       record is about, and nothing has been touched. If the broker really was \
+                       moved to another secret, clear the rotator's state so it works out from \
+                       the names which token that one holds; if the settings are wrong, put \
+                       them back",
+        );
+        return Ok(());
+    }
+
     // Every token the rotator could have made, in one listing. The sweep needs
     // it, the identification needs it, and asking once keeps the turn inside
     // the invocation's subrequest budget.
@@ -300,7 +334,7 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
     // handover settled below moves it: the rest of the turn has to be talking
     // about the token the broker is on now, not the one it was on when the
     // turn started.
-    let adopting = state.current.is_none();
+    let recording = state.current.is_none() || state.target.is_none();
     let mut current_id = match identify(&mut state, &mine, &prefix) {
         Ok(id) => id,
         Err(why) => {
@@ -314,7 +348,11 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
     // would have every one of them ask the names again. The names are the one
     // claim on a token that something outside the rotator can change, and
     // `rotation.adopted` has already said the rotator is taking this one on.
-    if adopting {
+    //
+    // The secret it was settled against goes down with it, so a later turn
+    // pointed at another one can tell.
+    if recording {
+        state.target = Some(rotation.target.clone());
         write_state(store, &state).await?;
     }
     let by_id = |id: &str| mine.iter().find(|token| token.id == id).cloned();
@@ -480,6 +518,15 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
         api, &client, store, &mut state, &prefix, &current, age, expiring, now, rotation,
     )
     .await
+}
+
+/// Whether the record is about a different secret than the settings now name.
+///
+/// A record that predates the field says nothing, and is taken as being about
+/// whatever is configured: there is nothing to compare, and refusing on a
+/// `None` would jam a deployment that had changed nothing.
+fn retargeted(state: &State, target: &Target) -> bool {
+    state.target.as_ref().is_some_and(|known| known != target)
 }
 
 /// Which token the broker holds, and why the rotator thinks so.
@@ -1424,12 +1471,22 @@ mod tests {
             }),
             retiring: vec![entry("older", Some(1_800_003_600))],
             creating: None,
+            target: Some(Target {
+                store_id: "0123456789abcdef0123456789abcdef".into(),
+                name: "cloudflare-token".into(),
+            }),
         };
         let json = serde_json::to_string(&state).expect("it serializes");
         let read: State = serde_json::from_str(&json).expect("it reads back");
         assert_eq!(read.current.as_deref(), Some("bound"));
         assert_eq!(read.pending.expect("pending").attempt, Attempt::Taken);
         assert_eq!(read.retiring[0].delete_after, Some(1_800_003_600));
+        assert_eq!(
+            read.target.expect("target").name,
+            "cloudflare-token",
+            "the secret the record is about has to survive the turn, or the next one \
+             can't tell it has been pointed somewhere else"
+        );
 
         // An empty state is an empty object, and reads back as one.
         let empty = serde_json::to_string(&State::default()).expect("it serializes");
@@ -1454,6 +1511,7 @@ mod tests {
             }),
             retiring: vec![entry("older", None)],
             creating: None,
+            target: None,
         };
         for known in ["bound", "copy", "replaced", "older"] {
             assert!(state.accounts_for(known), "{known}");
@@ -1566,5 +1624,45 @@ mod tests {
             }),
             "a swap in flight, a copy being made, 2 tokens draining"
         );
+    }
+
+    /// The record's `current` means "the token *that* secret holds". Pointed
+    /// at another secret it means nothing, and acting on it would write a copy
+    /// of the old secret's token — with the old secret's token's permissions —
+    /// over whatever the broker was given in the new one. Nothing can tell by
+    /// looking: a Secrets Store value isn't readable.
+    #[test]
+    fn notices_the_settings_naming_another_secret() {
+        let target = |store: &str, name: &str| Target {
+            store_id: store.into(),
+            name: name.into(),
+        };
+        let one = target("0123456789abcdef0123456789abcdef", "cloudflare-token");
+        let about = |t: Option<Target>| State {
+            current: Some("bound".into()),
+            target: t,
+            ..State::default()
+        };
+
+        assert!(!retargeted(&about(Some(one.clone())), &one));
+        assert!(
+            retargeted(
+                &about(Some(one.clone())),
+                &target("0123456789abcdef0123456789abcdef", "another-secret")
+            ),
+            "another secret in the same store is another secret"
+        );
+        assert!(
+            retargeted(
+                &about(Some(one.clone())),
+                &target("fedcba9876543210fedcba9876543210", "cloudflare-token")
+            ),
+            "and so is the same name in another store"
+        );
+
+        // A record from before the secret was kept has nothing to compare, and
+        // refusing on that would jam a deployment that had changed nothing.
+        assert!(!retargeted(&about(None), &one));
+        assert!(!retargeted(&State::default(), &one));
     }
 }

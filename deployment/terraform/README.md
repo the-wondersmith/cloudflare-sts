@@ -434,6 +434,28 @@ token. Until exactly one token matches, the rotator changes nothing and says so
 every hour — it will not guess, because guessing wrong means copying the wrong
 token into the broker's secret.
 
+### Changing which secret the broker uses
+
+The rotator writes down the secret its record is about. Everything else it
+remembers is said in terms of that one — "the token the broker holds" means
+the token *that* secret holds — so moving `cloudflare_token_secret` to a
+different store or name makes the rest of the record meaningless: the token it
+remembers belongs to the old secret, and rolling it would write a copy of that
+token, carrying that token's permissions, over whatever the broker was given
+in the new one.
+
+It cannot notice by looking. A Secrets Store secret's value is not readable,
+which is the same reason the handover has to be inferred from `last_used_on`.
+So it compares against what it wrote down, and a turn whose secret has changed
+logs `rotation.retargeted` and touches nothing.
+
+Changing the secret on purpose therefore takes two steps: apply the change,
+then clear the rotator's state so it identifies from the names which token the
+new secret holds — which means the new token has to carry the prefix too. The
+steps for clearing it are under [State backend](#state-backend); renaming the
+`cloudflare_token_secret` *value*, or changing which token that secret holds,
+is not this — only the store and name the module points at.
+
 ### Bounds
 
 Mirrored from the rotator's own guardrails, so a bad period is a plan error
