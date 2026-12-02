@@ -97,10 +97,11 @@ Everything runs inside the dev shell: `nix develop`, or the Dev Container.
 (cd crates/cloudflare-sts-sdk/openapi && npm ci && npm run generate)   # the OpenAPI document, after editing the .tsp
 cargo fmt --all --check && cargo test                                    # the crates' unit tests
 crates/cloudflare-sts-api/tests/run.sh                                 # the broker end to end, under wrangler dev
+crates/cloudflare-sts-cron/tests/run.sh                                # the rotator end to end, under wrangler dev
 (cd deployment/terraform && tofu test)                                   # the Terraform module
 ```
 
-Releases are cut by release-please from Conventional Commits. Each release is tagged `vX.Y.Z` and attaches the broker's `index.js`, `index_bg.wasm.base64` and their `SHA256SUMS`. Pin the action to a release tag or its commit SHA: before 1.0 there is no floating major tag, because minor releases may break.
+Releases are cut by release-please from Conventional Commits. Each release is tagged `vX.Y.Z` and attaches the broker's `index.js` and `index_bg.wasm.base64`, the rotator's as `cron-index.js` and `cron-index_bg.wasm.base64`, and one `SHA256SUMS` over all four. Pin the action to a release tag or its commit SHA: before 1.0 there is no floating major tag, because minor releases may break.
 
 ## License
 

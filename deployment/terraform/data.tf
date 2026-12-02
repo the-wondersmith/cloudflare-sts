@@ -32,6 +32,19 @@ data "http" "sha256sums" {
   url   = local.release_assets["SHA256SUMS"]
 }
 
+# The rotator's modules, from the same release and the same SHA256SUMS, under
+# names of their own. Only fetched when token_rotation is set and no local
+# build is given.
+data "http" "rotator_index_js" {
+  count = local.rotation && local.rotator_dir == null ? 1 : 0
+  url   = local.release_assets["cron-index.js"]
+}
+
+data "http" "rotator_index_bg_wasm" {
+  count = local.rotation && local.rotator_dir == null ? 1 : 0
+  url   = local.release_assets["cron-index_bg.wasm.base64"]
+}
+
 locals {
   index_js      = var.worker_dir != null ? file("${var.worker_dir}/index.js") : data.http.index_js[0].response_body
   wasm_download = var.worker_dir != null ? "" : data.http.index_bg_wasm[0].response_body
@@ -50,5 +63,35 @@ locals {
     lookup(local.checksums, "index.js", "") == sha256(local.index_js) &&
     lookup(local.checksums, "index_bg.wasm.base64", "") == sha256(local.wasm_download) &&
     (var.checksums_sha256 == null || sha256(local.sha256sums) == var.checksums_sha256)
+  )
+
+  rotator_name = var.rotator_worker_name
+
+  # A local build of the broker implies a local build of the rotator beside it,
+  # unless one is named: the two ship from one release, so a local broker with
+  # a downloaded rotator is almost always a mistake.
+  rotator_dir = (
+    var.rotator_worker_dir != null ? var.rotator_worker_dir :
+    var.worker_dir != null ? "${dirname(var.worker_dir)}/cloudflare-sts-cron" :
+    null
+  )
+
+  rotator_index_js = !local.rotation ? "" : (
+    local.rotator_dir != null
+    ? file("${local.rotator_dir}/index.js")
+    : data.http.rotator_index_js[0].response_body
+  )
+  rotator_wasm_download = local.rotation && local.rotator_dir == null ? data.http.rotator_index_bg_wasm[0].response_body : ""
+  rotator_wasm_base64 = !local.rotation ? "" : (
+    local.rotator_dir != null
+    ? filebase64("${local.rotator_dir}/index_bg.wasm")
+    : trimspace(local.rotator_wasm_download)
+  )
+
+  # The rotator ships in the broker's release, so checksums_sha256 covers it
+  # too: it pins SHA256SUMS, and these names are lines in that file.
+  rotator_release_ok = !local.rotation || local.rotator_dir != null || (
+    lookup(local.checksums, "cron-index.js", "") == sha256(local.rotator_index_js) &&
+    lookup(local.checksums, "cron-index_bg.wasm.base64", "") == sha256(local.rotator_wasm_download)
   )
 }

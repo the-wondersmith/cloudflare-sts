@@ -46,6 +46,30 @@ override_data {
         updated_at           = "2026-10-02T00:00:00Z"
         url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/4"
       },
+      {
+        name                 = "cron-index.js"
+        browser_download_url = "https://example.com/cron-index.js"
+        content_type         = "application/octet-stream"
+        created_at           = "2026-10-02T00:00:00Z"
+        id                   = 5
+        label                = ""
+        node_id              = "RA_test5"
+        size                 = 1
+        updated_at           = "2026-10-02T00:00:00Z"
+        url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/5"
+      },
+      {
+        name                 = "cron-index_bg.wasm.base64"
+        browser_download_url = "https://example.com/cron-index_bg.wasm.base64"
+        content_type         = "application/octet-stream"
+        created_at           = "2026-10-02T00:00:00Z"
+        id                   = 6
+        label                = ""
+        node_id              = "RA_test6"
+        size                 = 1
+        updated_at           = "2026-10-02T00:00:00Z"
+        url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/6"
+      },
     ]
   }
 }
@@ -61,12 +85,26 @@ override_data {
   values = { response_body = "AGFzbQEAAAA=" }
 }
 
+# The rotator ships in the same release, under names of its own. The same
+# bodies as the broker's, so the same two hashes stand for both.
+override_data {
+  target = data.http.rotator_index_js
+  values = { response_body = "export default {};" }
+}
+
+override_data {
+  target = data.http.rotator_index_bg_wasm
+  values = { response_body = "AGFzbQEAAAA=" }
+}
+
 override_data {
   target = data.http.sha256sums
   values = {
     response_body = <<-EOT
       9f085b1079ab38f776bbb3930dfd067a838ca3e0483aff8625f88837e8ed964c  index.js
       037e64cdc23d28f2d300b10174f8398968910e7520c8e68ad5eaa581f05a0137  index_bg.wasm.base64
+      9f085b1079ab38f776bbb3930dfd067a838ca3e0483aff8625f88837e8ed964c  cron-index.js
+      037e64cdc23d28f2d300b10174f8398968910e7520c8e68ad5eaa581f05a0137  cron-index_bg.wasm.base64
     EOT
   }
 }
@@ -330,7 +368,7 @@ run "pins_the_release" {
   command = plan
 
   variables {
-    checksums_sha256 = "c153336c0d57f29adad2594f0d9203287fc5ba40a8649cfe54fb4120f09fa797"
+    checksums_sha256 = "11ca0271b9b662dfe75a5a8e5a00771ae8e3a0106150099b4e813d618ed9a1ba"
   }
 }
 
@@ -462,4 +500,210 @@ run "profile_with_an_access" {
     condition     = jsondecode(local.config_json).profiles[1].access.audience == "https://nix.example.com" && length(jsondecode(local.config_json).profiles[1].token.policies) == 1
     error_message = "an access should reach the policy beside a token"
   }
+}
+
+# The rotator: a second Worker, deployed only when token_rotation is set.
+run "no_rotator_without_token_rotation" {
+  command = plan
+
+  assert {
+    condition     = length(cloudflare_worker.rotator) == 0 && length(cloudflare_worker_version.rotator) == 0
+    error_message = "leaving token_rotation unset should deploy no rotator at all"
+  }
+
+  assert {
+    condition     = length(cloudflare_workers_cron_trigger.rotator) == 0
+    error_message = "no rotation means no rotation cron"
+  }
+
+  assert {
+    condition     = length(data.http.rotator_index_js) == 0
+    error_message = "the rotator's artifacts shouldn't be downloaded when it isn't deployed"
+  }
+}
+
+run "rotator_is_its_own_worker_with_its_own_token" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30d"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = cloudflare_worker.rotator[0].name == "cloudflare-sts-cron"
+    error_message = "the rotator should be a Worker of its own"
+  }
+
+  # Nothing public: no workers.dev URL, and the module never gives it a route
+  # or a custom domain.
+  assert {
+    condition     = cloudflare_worker.rotator[0].subdomain.enabled == false
+    error_message = "the rotator should have no workers.dev URL: it serves no requests"
+  }
+
+  assert {
+    condition = anytrue([
+      for b in cloudflare_worker_version.rotator[0].bindings :
+      b.name == "CLOUDFLARE_STS_CRON_CLOUDFLARE_TOKEN" && b.type == "secrets_store_secret" && b.secret_name == "cloudflare-sts-rotator-token"
+    ])
+    error_message = "the rotator's own token should be a Secrets Store binding, not the broker's token"
+  }
+
+  assert {
+    condition = anytrue([
+      for b in cloudflare_worker_version.rotator[0].bindings :
+      b.name == "CLOUDFLARE_STS_CRON_STATE" && b.type == "durable_object_namespace" && b.class_name == "Rotator"
+    ])
+    error_message = "the rotator's state should be a Durable Object"
+  }
+
+  # SQLite-backed unless asked otherwise: the key-value backend is only for
+  # accounts that already have one, and SQLite is what keeps this on the
+  # Workers Free plan.
+  assert {
+    condition     = length(cloudflare_worker_version.rotator[0].migrations.new_sqlite_classes) == 1 && cloudflare_worker_version.rotator[0].migrations.new_sqlite_classes[0] == "Rotator"
+    error_message = "the Durable Object class should be created SQLite-backed by default"
+  }
+
+  assert {
+    condition     = cloudflare_worker_version.rotator[0].migrations.new_classes == null
+    error_message = "the key-value backend should not be asked for unless it was chosen"
+  }
+
+  assert {
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "37 * * * *"
+    error_message = "the rotator should run on its own cron, offset from the broker's"
+  }
+
+  # The settings name the same secret as the broker's own binding, from the
+  # same variable, so the two can't come to disagree.
+  assert {
+    condition = anytrue([
+      for b in cloudflare_worker_version.rotator[0].bindings :
+      b.name == "CLOUDFLARE_STS_CRON_ROTATION" &&
+      jsondecode(b.text).target.name == "cloudflare-sts-cloudflare-token" &&
+      jsondecode(b.text).every == "30d" &&
+      jsondecode(b.text).issuer == "https://cloudflare-sts-api.example.workers.dev"
+    ])
+    error_message = "the rotator's settings should name the broker's secret and its issuer"
+  }
+
+  # The broker is untouched: no new binding, and nothing about rotation.
+  assert {
+    condition     = length([for b in cloudflare_worker_version.this.bindings : b if strcontains(b.name, "CRON")]) == 0
+    error_message = "the broker should know nothing about the rotator"
+  }
+}
+
+run "rejects_a_rotation_period_that_is_too_short" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "2d"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+run "rejects_an_overlap_shorter_than_the_credentials_it_must_outlive" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30d"
+      overlap              = "2h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+run "rejects_an_overlap_more_than_half_the_period" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "4d"
+      overlap              = "3d"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+# Sharing the token would put "Secrets Store Write" back on the credential the
+# broker reads on every public request, which is the one thing the split is
+# for.
+run "rejects_sharing_the_brokers_token" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30d"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-cloudflare-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+run "rejects_a_period_that_isnt_a_duration" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "1 month"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [var.token_rotation]
+}
+
+# The backend is switchable for an account that already has a key-value-backed
+# namespace, which is the only kind that may create another. It is chosen once:
+# Cloudflare's storage type is immutable once the namespace exists.
+run "state_backend_can_be_key_value" {
+  command = plan
+
+  variables {
+    rotator_state_backend = "key_value"
+    token_rotation = {
+      every                = "30d"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = length(cloudflare_worker_version.rotator[0].migrations.new_classes) == 1 && cloudflare_worker_version.rotator[0].migrations.new_classes[0] == "Rotator"
+    error_message = "the Durable Object class should be created key-value-backed when asked for"
+  }
+
+  assert {
+    condition     = cloudflare_worker_version.rotator[0].migrations.new_sqlite_classes == null
+    error_message = "only one backend should be named"
+  }
+}
+
+run "rejects_a_state_backend_that_isnt_a_backend" {
+  command = plan
+
+  variables {
+    rotator_state_backend = "postgres"
+  }
+
+  expect_failures = [var.rotator_state_backend]
 }

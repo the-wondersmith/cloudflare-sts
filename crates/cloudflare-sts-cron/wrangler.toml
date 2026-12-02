@@ -1,0 +1,71 @@
+# The rotator under `wrangler dev`: the integration tests' setup. A
+# `stand-ins` build takes Cloudflare's API from the tests' stand-in, which they
+# serve on 127.0.0.1:8793 while they run, and exports the one `fetch` handler
+# the tests use to clear the Durable Object between scenarios. Releases are
+# built without `stand-ins` — no `fetch` handler, no public surface at all —
+# and deployed with deployment/terraform.
+#
+# There is no route and no custom domain: the cron is the only thing that
+# reaches a deployed rotator.
+name = "cloudflare-sts-cron"
+main = "build/index.js"
+compatibility_date = "2026-08-15"
+
+[build]
+command = "worker-build --dev --features stand-ins"
+
+[dev]
+port = 8792
+
+[observability]
+enabled = true
+
+# Offset from the broker's cleanup at :17 so the two aren't contending for the
+# same account's token listings.
+[triggers]
+crons = ["37 * * * *"]
+
+[vars]
+CLOUDFLARE_STS_CRON_ACCOUNT_ID = "0123456789abcdef0123456789abcdef"
+CLOUDFLARE_STS_CRON_CLOUDFLARE_URL = "http://127.0.0.1:8793/cloudflare/client/v4"
+# One JSON string rather than a table: it's read with `serde_json`, and a
+# string is the one shape that means the same thing in wrangler.toml and in a
+# Terraform `plain_text` binding.
+CLOUDFLARE_STS_CRON_ROTATION = '''
+{
+  "every": "30d",
+  "overlap": "25h",
+  "issuer": "http://127.0.0.1:8790",
+  "target": {
+    "store_id": "00000000000000000000000000000000",
+    "name": "cloudflare-token"
+  }
+}
+'''
+
+# The rotator's own token: "Account API Tokens Write" and "Secrets Store
+# Write", plus whatever the broker's token holds. Deliberately not the
+# broker's token — that is the whole point of this Worker.
+#
+# Secrets Store only, as the broker insists for its own: a plain
+# `wrangler secret` would put the value through Terraform's state.
+[[secrets_store_secrets]]
+binding = "CLOUDFLARE_STS_CRON_CLOUDFLARE_TOKEN"
+store_id = "00000000000000000000000000000000"
+secret_name = "cloudflare-rotator-token"
+
+# One instance, holding the record of what the rotator is in the middle of.
+# Workers KV can't hold it: it's eventually consistent and takes one write per
+# key per second, which a swap exceeds whenever Cloudflare answers quickly.
+[[durable_objects.bindings]]
+name = "CLOUDFLARE_STS_CRON_STATE"
+class_name = "Rotator"
+
+# SQLite-backed, as a deployment's is unless `rotator_state_backend` says
+# otherwise: the key-value one is "only available to accounts that already have
+# a key-value-backed namespace", and SQLite is what keeps this on the Workers
+# Free plan. The rotator uses only the key-value storage API, which both
+# backends serve, so the tests exercise the same code either way.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Rotator"]

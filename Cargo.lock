@@ -428,6 +428,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudflare-sts-cron"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "cloudflare",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tracing-web",
+ "worker",
+]
+
+[[package]]
 name = "cloudflare-sts-sdk"
 version = "0.8.0"
 dependencies = [

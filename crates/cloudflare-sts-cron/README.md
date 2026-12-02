@@ -1,0 +1,174 @@
+# cloudflare-sts-cron
+
+The rotator: a companion Worker that rolls the broker's Cloudflare token on a
+period. It runs on a cron, serves no requests, and is deployed only if you ask
+for it.
+
+## Why it isn't part of the broker
+
+Replacing the token means writing Secrets Store, and that needs **Secrets Store
+Write** on whatever token makes the call. Doing it inside `cloudflare-sts-api`
+would put that permission on the credential the broker reads on every public
+request.
+
+Here it sits on a token of its own that nothing public ever touches. The
+broker's token keeps exactly the permissions it had, and the broker knows
+nothing about any of this: no new binding, no new setting, no code path. The
+two Workers share one thing — the Secrets Store secret, which the broker reads
+and the rotator writes.
+
+## What it needs
+
+A Cloudflare token of its own, in its own Secrets Store secret, with:
+
+- **Account API Tokens Write** — to copy and delete tokens.
+- **Secrets Store Write** — to write the copy into the secret the broker reads.
+- Whatever the broker's token holds. A token can't grant what its creator
+  lacks, so the rotator has to be at least as privileged as the thing it
+  copies.
+
+That makes the rotator *more* privileged than the broker, which is the point:
+the privilege is concentrated in a Worker with no public surface instead of
+spread onto one with a public surface.
+
+> The "can't grant what its creator lacks" rule is how Cloudflare's token API
+> is understood to behave, but it isn't stated in the API reference. Confirm it
+> against your account before relying on a narrower rotator token.
+
+## Switching it on
+
+**Rename the broker's token first.** The rotator can't ask `tokens/verify`
+which token the broker is — that answers "the token I am", and the rotator is
+a different token. It settles the question by name instead: the broker's token
+must be named with the prefix the rotator derives from the broker's URL.
+
+```
+cloudflare-sts-broker:<broker host>.<digest>:<anything>
+```
+
+The exact prefix for your deployment is in the `rotation.unidentified` log
+line, which is what the rotator emits until it finds exactly one match. Run it
+once, read the prefix out of the log, rename the token in the dashboard to
+start with it, and the next turn adopts it.
+
+Renaming doesn't invalidate a token — the name is metadata. If the rotator
+finds no match, or more than one it can't account for, it changes nothing and
+says so. It will not guess: guessing wrong means copying the wrong token into
+the broker's secret.
+
+Then set `token_rotation` in the Terraform module; see
+`deployment/terraform/README.md`.
+
+## How it rolls the token
+
+It **replaces** the token rather than rolling the value in place.
+`PUT /tokens/{id}/value` invalidates the old value the moment it answers, so a
+Secrets Store write that then failed would leave the broker holding a dead
+credential nobody can authenticate with to fix. Instead the rotator:
+
+1. Copies the broker's token — same policies, same `condition`, no expiry.
+2. Checks the copy works.
+3. Writes the copy into the secret the broker's binding reads.
+4. Deletes the token it replaced, once that token has gone quiet.
+
+Every failure path leaves the old token live and the broker serving.
+
+### How it knows the broker has picked up the copy
+
+By `last_used_on`. The rotator notes what the copy's `last_used_on` was after
+its own one-and-only use of it — the check in step 2 — and the handover is that
+value advancing. Nothing but the broker holds the copy, so nothing else can
+move it. Comparing against a baseline rather than against "has it been used at
+all" is what makes this survive `last_used_on` being coarse or late.
+
+A deployment with no traffic still makes progress: the broker's own hourly
+cleanup cron uses its token, so `last_used_on` advances regardless of request
+volume.
+
+### How long the replaced token lives
+
+`overlap` after it goes quiet, not after the write. The R2 credentials the
+broker hands out name the token as their `parent_access_key_id`, so deleting it
+takes them with it, and it goes on fathering them for as long as anything is
+still reading it. `last_used_on` is what says it has stopped.
+
+`overlap` must be at least **24h5m**: 24h is the broker's own cap on a
+profile's `max_ttl`, so that is the longest-lived credential the replaced token
+can be the parent of. The rotator never reads the broker's policy, so it checks
+against that ceiling; the Terraform module knows the actual profiles and checks
+the tighter bound at plan time.
+
+**The token the broker is using is never deleted**, however overdue. A
+`target` naming the wrong secret jams visibly rather than taking the broker
+down.
+
+## What it remembers
+
+One Durable Object, `Rotator`, with one key. It holds the token it believes the
+broker has, a swap in flight, the tokens waiting to go quiet, and the name of a
+copy it is about to make.
+
+A Durable Object rather than Workers KV because the turn has to read the
+record, act, and write it back with nothing interleaving. KV is eventually
+consistent and takes one write per key per second, which a swap exceeds
+whenever Cloudflare answers quickly — a turn that couldn't record itself would
+have to undo itself.
+
+The class is SQLite-backed by default, which is what keeps this on the Workers
+Free plan and is the only backend a new namespace can normally be created with.
+The Terraform module's `rotator_state_backend` can ask for the key-value
+backend instead, which is only creatable on an account that already has one.
+The rotator is the same either way: it uses only the key-value storage API,
+which both backends serve, and never reaches for `storage.sql`. The choice is
+fixed at the first deploy — Cloudflare's storage type is immutable once the
+namespace exists.
+
+A turn that dies mid-swap leaves a record the next one reconciles. Where the
+record can't say what happened, the rotator changes nothing and says so: both
+tokens are valid, so the broker keeps serving either way.
+
+## What it logs
+
+Every line is JSON, with `event` naming what happened.
+
+| Event | Meaning |
+| --- | --- |
+| `rotation.done` | The turn finished. |
+| `rotation.failed` | The turn didn't, with `message`. Nothing was left broken. |
+| `rotation.unidentified` | Which token is the broker's can't be told. Nothing was touched; the message carries the prefix to rename to. |
+| `rotation.adopted` | A token the rotator has taken responsibility for — the broker's, found by name, or a stray it made earlier. |
+| `rotation.started` | A swap is beginning. |
+| `rotation.swapped` | The copy is in the secret. |
+| `rotation.handover` | The broker has picked the copy up; the replaced token starts draining. |
+| `rotation.retired` | A replaced token that went quiet has been deleted. |
+| `rotation.waiting` | A handover hasn't shown up. Usually `target` naming a secret the broker isn't bound to. |
+| `rotation.voided` | A swap that never took, cleared. |
+| `rotation.discarded` | A copy given up on. |
+| `rotation.swept` | A copy an unanswered create left behind, deleted. |
+| `rotation.unsettled` | A swap that can't be settled from here, with what to do. |
+| `rotation.stuck` | The broker is on neither the copy nor the token it replaced. |
+| `rotation.expiry_dropped` | The token being replaced had an expiry; its replacement doesn't. |
+| `rotation.unrecorded` | The swap succeeded but recording it didn't. The next turn settles it. |
+| `rotation.skipped` | Nothing to judge the token's age by. |
+
+## Limitations
+
+- **The replacement has a new ID and no expiry.** Anything naming the broker's
+  token by ID needs updating, and a token you gave an `expires_on` is replaced
+  by one that doesn't expire — the rotation period is its lifetime now.
+- **The overlap is only as good as the policy it was checked against.**
+  Credentials issued under a `max_ttl` that has since been shortened can
+  outlive it.
+- **`last_used_on`'s refresh rate is undocumented.** Cloudflare's schema says
+  only "Last time the token was used." Everything here is measured in hours, so
+  lag of minutes doesn't matter, but nothing should be built on it being
+  prompt.
+- **Nothing rotates the rotator's own token.** It is the credential with no
+  end, now with fewer things able to reach it.
+
+## Tests
+
+```sh
+cargo test -p cloudflare-sts-cron       # the guardrails, naming, and the retirement decision
+crates/cloudflare-sts-cron/tests/run.sh # end to end, under wrangler dev
+```

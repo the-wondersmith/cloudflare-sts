@@ -365,6 +365,116 @@ worker-build --release   # worker_dir = ".../crates/cloudflare-sts-api/build"
 | `checksums_sha256` | no | `null` | Expected SHA-256 of the release's `SHA256SUMS`. |
 | `worker_name` | no | `cloudflare-sts-api` | Worker script name. |
 | `worker_compatibility_date` | no | `2026-08-15` | Workers compatibility date. |
+| `token_rotation` | no | `null` | Roll the broker's Cloudflare token on a period, with a second cron-only Worker. `{ every?, overlap?, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
+| `rotator_worker_name` | no | `cloudflare-sts-cron` | Worker script name for the rotator. |
+| `rotator_worker_dir` | no | beside `worker_dir` | A local build of the rotator to deploy instead of a release. |
+| `rotator_state_backend` | no | `sqlite` | Storage backend for the rotator's Durable Object class: `sqlite` or `key_value`. Fixed at the first apply. See [State backend](#state-backend). |
+
+## Rotating the broker's token
+
+The broker's Cloudflare token is its one credential with no end. Set
+`token_rotation` and the module deploys a second Worker, the **rotator**, which
+replaces that token on a period. Leave it `null` and nothing is deployed and
+nothing changes.
+
+```hcl
+token_rotation = {
+  every   = "30d" # how old the broker's token may get
+  overlap = "25h" # how long the one it replaces stays alive after it goes quiet
+
+  # The rotator's own token. NOT the broker's.
+  rotator_token_secret = {
+    secret_store_id = "<secrets-store-id>"
+    secret_name     = "cloudflare-sts-rotator-token"
+  }
+}
+```
+
+### It gets its own token, on purpose
+
+Writing Secrets Store needs **Secrets Store Write**, and the point of a
+separate Worker is that the permission doesn't land on the credential the
+broker reads on every public request. `rotator_token_secret` must therefore be
+a different secret from `cloudflare_token_secret`; the module refuses a plan
+where they're the same.
+
+The rotator's token needs **Account API Tokens Write**, **Secrets Store
+Write**, and whatever the broker's token holds — a token can't grant what its
+creator lacks, and the rotator's job is to make copies of the broker's.
+
+```sh
+wrangler secrets-store secret create "$STORE_ID" \
+  --name cloudflare-sts-rotator-token --scopes workers --remote
+```
+
+### Rename the broker's token first
+
+This is a one-time step, and rotation won't start without it.
+
+The rotator can't ask Cloudflare "which token is the broker's" — `tokens/verify`
+answers "the token I am", and the rotator is a different token. It settles the
+question by name: the broker's token must be named with the prefix the rotator
+derives from the broker's URL.
+
+Deploy with `token_rotation` set, let one cron turn run, and read the prefix
+out of the `rotation.unidentified` line in Workers Logs. Rename the token in
+`cloudflare_token_secret` to start with it. Renaming doesn't invalidate a
+token. Until exactly one token matches, the rotator changes nothing and says so
+every hour — it will not guess, because guessing wrong means copying the wrong
+token into the broker's secret.
+
+### Bounds
+
+Mirrored from the rotator's own guardrails, so a bad period is a plan error
+rather than a Worker that refuses its settings an hour later:
+
+- `every` between `3d` and `365d`.
+- `overlap` at least `24h5m` and at most half of `every`.
+
+`overlap` has to outlive the longest-lived R2 credential the replaced token is
+the parent of, because deleting it takes them with it; `24h` is the broker's
+own cap on a profile's `max_ttl`.
+
+### State backend
+
+The rotator's state is a Durable Object. `rotator_state_backend` picks which
+backend its class is created with:
+
+| Value | When |
+|---|---|
+| `sqlite` (default) | Everyone. Available on the Workers Free plan, and the only backend a new namespace can normally be created with. |
+| `key_value` | Only useful on an account that already has a key-value-backed namespace, which is the only kind permitted to create another. |
+
+The rotator behaves identically on either. It uses only the key-value storage
+API, which both backends serve, and never reaches for `storage.sql`.
+
+> **Chosen once, at the first apply.** Cloudflare's storage type is immutable
+> once the namespace exists: changing this afterwards is refused with
+> `storage_type_mismatch`. Crossing over means deleting the namespace — and the
+> rotator's record of what it is in the middle of — and re-provisioning. If you
+> have no reason to pick, leave it alone.
+
+If you do have to cross over, do it when nothing is in flight: check Workers
+Logs for a turn that logged `rotation.done` with no `rotation.waiting` or
+`rotation.unsettled` before it, so the state being lost is a state with nothing
+outstanding. A rotator that loses its record mid-swap falls back to the names,
+and refuses to act while more than one token matches.
+
+### Upgrading an existing deployment
+
+Two applies, in this order:
+
+```sh
+tofu apply                        # upgrade the broker, with token_rotation still null
+tofu apply -var-file=rotation.tfvars   # then add token_rotation
+```
+
+The first is only needed if you're also moving to a release that ships the
+rotator; after that, adding `token_rotation` is a single apply. The broker is
+not modified by turning rotation on — it gains no binding and no setting.
+
+See the [rotator's README](../../crates/cloudflare-sts-cron) for what it logs
+and what it can't do.
 
 ## Outputs
 

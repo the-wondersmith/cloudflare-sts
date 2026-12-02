@@ -108,8 +108,83 @@ variable "worker_name" {
   default     = "cloudflare-sts-api"
 }
 
+variable "rotator_worker_name" {
+  type        = string
+  description = "Cloudflare Worker script name for the rotator, when token_rotation is set."
+  default     = "cloudflare-sts-cron"
+}
+
+variable "rotator_worker_dir" {
+  type        = string
+  description = "Path to a locally built rotator: a directory with index.js and index_bg.wasm, as worker-build --release writes them. Deploys it instead of downloading a release. Defaults to worker_dir's sibling when worker_dir is set."
+  default     = null
+}
+
+variable "rotator_state_backend" {
+  type        = string
+  description = <<-EOT
+    Storage backend for the rotator's Durable Object class: "sqlite" or "key_value".
+
+    Leave it alone unless you know you want the other one. "sqlite" is the default because a new key-value-backed namespace can only be created on an account that already has one, and because SQLite-backed Durable Objects are available on the Workers Free plan where key-value-backed ones are not. The rotator itself works the same on either: it only uses the key-value storage API, which both backends serve.
+
+    Chosen once, at the first apply. Cloudflare's storage type is immutable once the namespace exists, and changing this afterwards is refused with `storage_type_mismatch` — crossing over means deleting the namespace and its state and re-provisioning.
+  EOT
+  default     = "sqlite"
+
+  validation {
+    condition     = contains(["sqlite", "key_value"], var.rotator_state_backend)
+    error_message = "rotator_state_backend must be \"sqlite\" or \"key_value\"."
+  }
+}
+
 variable "worker_compatibility_date" {
   type        = string
   description = "Workers runtime compatibility date."
   default     = "2026-08-15"
+}
+
+variable "token_rotation" {
+  type = object({
+    every   = optional(string, "30d")
+    overlap = optional(string, "25h")
+    rotator_token_secret = object({
+      secret_store_id = string
+      secret_name     = string
+    })
+  })
+  description = <<-EOT
+    Roll the broker's Cloudflare token on a period, with a second Worker that runs on a cron and serves no requests. Leave it null and nothing is deployed and nothing changes.
+
+    `rotator_token_secret` is a Secrets Store secret holding the rotator's own Cloudflare token — deliberately not the broker's. It needs "Account API Tokens Write" and "Secrets Store Write", plus whatever the broker's token holds, since a token can't grant what its creator lacks. Keeping it separate is the point: the credential that may write Secrets Store is never the one read on a public request.
+
+    Before switching this on, rename the token in `cloudflare_token_secret` so its name starts with the prefix in the rotator's README. That is how it tells which token is the broker's, and it refuses to run rather than guess.
+  EOT
+  default     = null
+
+  # Shape only. The numeric bounds are preconditions on the rotator's Worker
+  # version, where the parsed durations are in hand: a validation block may
+  # only refer to its own variable.
+  validation {
+    condition = var.token_rotation == null || can(regex(
+      "^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.token_rotation.every
+    ))
+    error_message = "token_rotation.every must be a duration such as 30d or 720h."
+  }
+
+  validation {
+    condition = var.token_rotation == null || can(regex(
+      "^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.token_rotation.overlap
+    ))
+    error_message = "token_rotation.overlap must be a duration such as 25h."
+  }
+
+  validation {
+    condition     = var.token_rotation == null || try(trimspace(var.token_rotation.every) != "", false)
+    error_message = "token_rotation.every must not be empty."
+  }
+
+  validation {
+    condition     = var.token_rotation == null || try(trimspace(var.token_rotation.overlap) != "", false)
+    error_message = "token_rotation.overlap must not be empty."
+  }
 }

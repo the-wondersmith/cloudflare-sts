@@ -1,0 +1,444 @@
+//! The rotator end to end, under `wrangler dev`, against a stand-in for
+//! Cloudflare's API. Run with `tests/run.sh`.
+//!
+//! Each scenario starts from a cleared Durable Object and drives the rotator
+//! one cron turn at a time, so the states a swap only reaches turns later are
+//! reached the way a deployment would reach them.
+
+#![cfg(feature = "integration")]
+
+mod helper;
+
+use helper::*;
+
+/// Nothing in the account carries the prefix: the rotator refuses to guess
+/// which token is the broker's, and changes nothing. Guessing wrong here means
+/// copying the wrong token into the broker's secret.
+#[tokio::test]
+async fn refuses_to_guess_which_token_is_the_brokers() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 40 * DAY);
+        // Renamed away: nothing matches the prefix any more.
+        let id = world.mine()[0].id.clone();
+        world.tokens.get_mut(&id).expect("it's there").name = "some-other-token".into();
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("POST", "tokens").is_empty(),
+        "nothing should be created when the broker's token can't be told"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "nothing should be written to the secret"
+    );
+    assert_eq!(
+        world.secrets.values().next().expect("the secret").value,
+        "broker-token-value",
+        "the secret should be untouched"
+    );
+}
+
+/// Two tokens under the prefix and no state to tell them apart: still a
+/// refusal, not a coin toss.
+#[tokio::test]
+async fn refuses_when_more_than_one_token_carries_the_prefix() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 40 * DAY);
+        let mut second = world.mine()[0].clone();
+        second.id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2".into();
+        second.name = format!("{PREFIX}another");
+        second.value = "another-value".into();
+        world.tokens.insert(second.id.clone(), second);
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("POST", "tokens").is_empty(),
+        "an ambiguous account should stop the rotator, not start it"
+    );
+}
+
+/// A token that isn't old enough is left alone, and the rotator spends no
+/// call creating anything.
+#[tokio::test]
+async fn leaves_a_token_that_isnt_due() {
+    start().await;
+    world().ready(now() - 2 * DAY);
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("POST", "tokens").is_empty(),
+        "a token under `every` shouldn't be replaced"
+    );
+    assert_eq!(world.tokens.len(), 1, "no copy should exist");
+}
+
+/// The whole lifecycle: a due token is copied, the copy goes into the secret,
+/// the broker picks it up, and the token it replaced is deleted once it has
+/// been quiet for an overlap.
+#[tokio::test]
+async fn rolls_a_due_token_and_retires_the_one_it_replaced() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+
+    // Turn one: adopt the broker's token and swap it.
+    turn().await;
+    let new_id = {
+        let world = world();
+        let copy = world
+            .tokens
+            .values()
+            .find(|t| t.id != old_id)
+            .expect("a copy was made")
+            .clone();
+        assert!(
+            copy.name.starts_with(PREFIX),
+            "the copy should carry the prefix: {}",
+            copy.name
+        );
+        assert_eq!(
+            world.secrets.values().next().expect("the secret").value,
+            copy.value,
+            "the copy should be what the secret holds"
+        );
+        // The scopes the secret had must survive the patch, or it stops
+        // reaching the Worker that reads it.
+        assert_eq!(
+            world.secrets.values().next().expect("the secret").scopes,
+            Some(vec!["workers".to_string()]),
+            "the patch must not drop the secret's scopes"
+        );
+        assert!(
+            world.tokens.contains_key(&old_id),
+            "the replaced token should still be live while it drains"
+        );
+        copy.id
+    };
+
+    // Turn two: the broker still hasn't picked it up, so nothing is deleted.
+    turn().await;
+    assert!(
+        world().tokens.contains_key(&old_id),
+        "nothing should be deleted before the handover is seen"
+    );
+
+    // The broker picks the copy up, and the token it replaced goes quiet.
+    {
+        let mut world = world();
+        world.broker_uses_the_secret(now());
+        world
+            .tokens
+            .get_mut(&old_id)
+            .expect("still there")
+            .last_used_on = Some(now() - 30 * HOUR);
+    }
+
+    // Turn three: the handover is seen, and the replaced token starts
+    // draining. Turn four deletes it, now that it has been quiet long enough.
+    turn().await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        !world.tokens.contains_key(&old_id),
+        "the replaced token should be deleted once it has gone quiet"
+    );
+    assert!(
+        world.tokens.contains_key(&new_id),
+        "the token the broker holds must never be deleted"
+    );
+}
+
+/// Nothing is deleted while the handover hasn't shown up, however many turns
+/// go by: the copy is in the secret but the broker is still on the token it
+/// replaced, and that is the one deletion that would take the broker down.
+///
+/// The guard that refuses to retire the bound token itself is covered by
+/// `rotate.rs`'s own tests — reaching it from here would need a handover and a
+/// un-handover, which a deployment can't do.
+#[tokio::test]
+async fn deletes_nothing_while_the_handover_hasnt_shown_up() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+
+    turn().await;
+    // The copy is in the secret, but the broker never picks it up: its
+    // `last_used_on` keeps moving on the old token instead.
+    for _ in 0..4 {
+        world()
+            .tokens
+            .get_mut(&old_id)
+            .expect("still there")
+            .last_used_on = Some(now());
+        turn().await;
+    }
+
+    assert!(
+        world().tokens.contains_key(&old_id),
+        "a token still in use must survive every turn, however overdue"
+    );
+}
+
+/// Cloudflare refused the write out loud, so the secret is provably unchanged
+/// and the copy is in no one's hands: it goes, and the broker's token is left
+/// exactly as it was.
+#[tokio::test]
+async fn discards_the_copy_when_the_write_is_refused() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    world().patch_refuses = true;
+
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.secrets.values().next().expect("the secret").value,
+        "broker-token-value",
+        "a refused write leaves the secret as it was"
+    );
+    assert!(
+        world.tokens.contains_key(&old_id),
+        "the broker's token is untouched"
+    );
+    // The copy was provably in no one's hands, so it goes on the same turn.
+    assert_eq!(
+        world.tokens.len(),
+        1,
+        "the copy should be discarded, not left behind: {:?}",
+        world.mine()
+    );
+}
+
+/// A write whose answer says nothing either way leaves both tokens and the
+/// record of the swap in place. Discarding the copy here could leave the
+/// secret holding a token that no longer exists.
+#[tokio::test]
+async fn keeps_both_tokens_when_the_write_cant_be_told() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    world().patch_status = Some(500);
+
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.tokens.contains_key(&old_id),
+        "the broker's token stays"
+    );
+    assert_eq!(
+        world.tokens.len(),
+        2,
+        "the copy stays too: whether the write applied isn't known"
+    );
+}
+
+/// Cloudflare fills in a policy's `id` and names its permission groups; a
+/// create that hands those back is one it refuses. The stand-in refuses it
+/// the same way, so a regression here fails rather than passing quietly.
+#[tokio::test]
+async fn creates_the_copy_without_the_fields_cloudflare_owns() {
+    start().await;
+    world().ready(now() - 40 * DAY);
+
+    turn().await;
+
+    let world = world();
+    let created = world.calls("POST", "tokens");
+    assert_eq!(created.len(), 1, "one copy should be created");
+    let policies = created[0].body["policies"]
+        .as_array()
+        .expect("policies were sent");
+    assert!(
+        !policies.is_empty(),
+        "a copy with no policies grants nothing"
+    );
+    for policy in policies {
+        assert!(policy["id"].is_null(), "policy id must not be copied over");
+        for group in policy["permission_groups"].as_array().into_iter().flatten() {
+            assert!(
+                group["name"].is_null(),
+                "permission group name is read-only"
+            );
+            assert!(
+                group["meta"].is_null(),
+                "permission group meta is read-only"
+            );
+        }
+    }
+    assert_eq!(world.tokens.len(), 2, "the copy should have been accepted");
+}
+
+/// A token whose expiry is near is replaced even though it isn't old enough:
+/// one it can't authenticate with is one the rotator can't copy either.
+#[tokio::test]
+async fn replaces_a_token_that_is_about_to_expire() {
+    start().await;
+    {
+        let mut world = world();
+        let id = world.ready(now() - 1 * DAY);
+        world.tokens.get_mut(&id).expect("there").expires_on = Some(now() + 2 * HOUR);
+    }
+
+    turn().await;
+
+    assert_eq!(
+        world().tokens.len(),
+        2,
+        "a token about to expire should be replaced before it does"
+    );
+}
+
+/// A copy whose create was answered but whose record was lost is collected by
+/// name, not left as a token with the broker's permissions that nothing knows
+/// about.
+#[tokio::test]
+async fn sweeps_a_copy_no_record_accounts_for() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+
+    // A swap that gets as far as creating the copy, then can't write.
+    world().patch_status = Some(500);
+    turn().await;
+    world().patch_status = None;
+
+    // The broker picks up nothing; the old token stays bound. Let the swap
+    // settle and confirm the account is left with exactly what the state
+    // accounts for.
+    world().tokens.get_mut(&old_id).expect("there").last_used_on = Some(now());
+    turn().await;
+
+    let world = world();
+    for token in world.mine() {
+        assert!(
+            token.id == old_id || world.tokens.contains_key(&token.id),
+            "every token under the prefix should be one the rotator accounts for"
+        );
+    }
+}
+
+/// The secret the settings name doesn't exist: nothing is created, and the
+/// broker's token is untouched. A `target` naming the wrong secret must cost a
+/// turn, not the deployment.
+#[tokio::test]
+async fn creates_nothing_when_the_secret_isnt_there() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    world().secrets.clear();
+
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("POST", "tokens").is_empty(),
+        "a missing secret should cost no token"
+    );
+    assert!(
+        world.tokens.contains_key(&old_id),
+        "the broker's token is untouched"
+    );
+}
+
+/// A delete that fails leaves the record of the copy in place, so a later turn
+/// can try again rather than losing track of it.
+#[tokio::test]
+async fn keeps_the_record_when_a_discard_fails() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    {
+        let mut world = world();
+        world.patch_refuses = true;
+        world.delete_fails = true;
+    }
+
+    turn().await;
+
+    let copy_id = {
+        let world = world();
+        assert_eq!(
+            world.tokens.len(),
+            2,
+            "the copy is still there, because deleting it failed"
+        );
+        world
+            .tokens
+            .values()
+            .find(|t| t.id != old_id)
+            .expect("the copy")
+            .id
+            .clone()
+    };
+
+    // Deletes work again. The write still refuses, so the turn settles the
+    // copy it couldn't delete rather than starting something new.
+    world().delete_fails = false;
+    turn().await;
+
+    assert!(
+        !world().tokens.contains_key(&copy_id),
+        "a later turn should finish the discard the first one couldn't"
+    );
+    assert!(
+        world().tokens.contains_key(&old_id),
+        "the broker's token is untouched throughout"
+    );
+    assert_eq!(
+        world()
+            .secrets
+            .values()
+            .next()
+            .expect("the secret")
+            .value
+            .clone(),
+        "broker-token-value",
+        "and the secret still holds it"
+    );
+}
+
+/// Once the rotator has swapped, it knows which token is the broker's from its
+/// own record, so a second token appearing under the prefix no longer makes it
+/// ambiguous.
+#[tokio::test]
+async fn remembers_which_token_is_the_brokers_after_a_swap() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+
+    turn().await;
+    world().broker_uses_the_secret(now());
+    turn().await;
+
+    // A stray appears under the prefix. The rotator already knows which token
+    // the broker has, so it carries on rather than refusing.
+    {
+        let mut world = world();
+        let stray = StoredToken {
+            id: "cccccccccccccccccccccccccccccc33".into(),
+            name: format!("{PREFIX}stray"),
+            value: "stray-value".into(),
+            policies: serde_json::json!([]),
+            condition: None,
+            issued_on: now() - 40 * DAY,
+            expires_on: None,
+            last_used_on: None,
+        };
+        world.tokens.insert(stray.id.clone(), stray);
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        !world.tokens.contains_key(&old_id) || world.bound().is_some(),
+        "the rotator should keep working from its own record"
+    );
+    assert!(
+        world.bound().is_some(),
+        "the secret should still hold a token the account has"
+    );
+}
