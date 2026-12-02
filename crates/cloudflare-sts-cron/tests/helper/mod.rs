@@ -95,6 +95,12 @@ pub struct StoredToken {
     pub issued_on: i64,
     pub expires_on: Option<i64>,
     pub last_used_on: Option<i64>,
+    /// A use Cloudflare has recorded but hasn't published yet: it is not in
+    /// any answer until [`World::publishes_the_delayed_use`] moves it into
+    /// `last_used_on`. The field's refresh rate is undocumented, so the
+    /// rotator has to hold up when the mark of its own check of a copy is
+    /// still on its way.
+    pub unpublished_use: Option<i64>,
 }
 
 impl StoredToken {
@@ -154,6 +160,9 @@ pub struct World {
     pub delete_fails: bool,
     /// Refuse token creation.
     pub create_fails: bool,
+    /// Record what a `tokens/verify` uses without publishing it, so a copy
+    /// comes back with no `last_used_on` at all until the test says otherwise.
+    pub verify_publishes_late: bool,
     /// How many tokens the stand-in has minted, for unique IDs.
     pub minted: usize,
 }
@@ -181,6 +190,7 @@ impl World {
                 issued_on,
                 expires_on: None,
                 last_used_on: Some(issued_on),
+                unpublished_use: None,
             },
         );
         self.secrets.insert(
@@ -221,6 +231,18 @@ impl World {
         let Some(bound) = self.bound() else { return };
         if let Some(token) = self.tokens.get_mut(&bound.id) {
             token.last_used_on = Some(at);
+        }
+    }
+
+    /// Cloudflare catches up: every use it had recorded and not shown is now
+    /// in `last_used_on`. What surfaces is the moment of the use, not the
+    /// moment it surfaced — so a check the rotator made turns ago arrives
+    /// carrying that turn's timestamp, and must not be read as the broker's.
+    pub fn publishes_the_delayed_use(&mut self) {
+        for token in self.tokens.values_mut() {
+            if let Some(at) = token.unpublished_use.take() {
+                token.last_used_on = Some(at);
+            }
         }
     }
 
@@ -375,8 +397,14 @@ async fn cloudflare(
                 // field follows a use — and because a whole scenario here runs
                 // inside one second, which would otherwise make the rotator's
                 // own use of a copy indistinguishable from the broker's.
+                let used_at = now() - 60;
+                let late = world.verify_publishes_late;
                 if let Some(held) = world.tokens.get_mut(&token.id) {
-                    held.last_used_on = Some(now() - 60);
+                    if late {
+                        held.unpublished_use = Some(used_at);
+                    } else {
+                        held.last_used_on = Some(used_at);
+                    }
                 }
                 ok(json!({ "id": token.id, "status": "active" }))
             }
@@ -434,6 +462,7 @@ async fn cloudflare(
             issued_on: now(),
             expires_on: None,
             last_used_on: None,
+            unpublished_use: None,
         };
         world.tokens.insert(id.clone(), token);
         return ok(json!({ "id": id, "value": value, "status": "active" }));

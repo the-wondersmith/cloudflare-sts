@@ -81,6 +81,17 @@ value advancing. Nothing but the broker holds the copy, so nothing else can
 move it. Comparing against a baseline rather than against "has it been used at
 all" is what makes this survive `last_used_on` being coarse or late.
 
+When Cloudflare hasn't published that check by the time the rotator looks,
+there is no baseline to compare against, and the first timestamp to appear may
+still be the check's own. The rotator holds the moment the check finished for
+that case: `last_used_on` records when a token was used and not when Cloudflare
+got round to showing it, so a mark at or around the check is the rotator's
+however many turns late it lands. Only one past it can be the broker's.
+
+A write the secret refused outright settles on the record and never looks at a
+timestamp at all: the secret kept what it had, so the broker has never held the
+copy and there is no handover to find.
+
 A deployment with no traffic still makes progress: the broker's own hourly
 cleanup cron uses its token, so `last_used_on` advances regardless of request
 volume.
@@ -113,6 +124,13 @@ record, act, and write it back with nothing interleaving. KV is eventually
 consistent and takes one write per key per second, which a swap exceeds
 whenever Cloudflare answers quickly — a turn that couldn't record itself would
 have to undo itself.
+
+That gets the rotator strongly-consistent storage, but not a turn to itself:
+a Durable Object's input gates hold events back around a storage operation, not
+around the calls to Cloudflare a turn spends most of its life awaiting. The
+object keeps a flag for that, and a cron firing that arrives while a turn is
+running is dropped — the turn already in flight does everything the second
+would.
 
 The class is SQLite-backed by default, which is what keeps this on the Workers
 Free plan and is the only backend a new namespace can normally be created with.
@@ -149,6 +167,7 @@ Every line is JSON, with `event` naming what happened.
 | `rotation.stuck` | The broker is on neither the copy nor the token it replaced. |
 | `rotation.expiry_dropped` | The token being replaced had an expiry; its replacement doesn't. |
 | `rotation.unrecorded` | The swap succeeded but recording it didn't. The next turn settles it. |
+| `rotation.overlapped` | A cron firing arrived while a turn was running, and was dropped. |
 | `rotation.skipped` | Nothing to judge the token's age by. |
 
 ## Limitations

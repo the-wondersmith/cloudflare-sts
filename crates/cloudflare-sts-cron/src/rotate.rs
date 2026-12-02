@@ -157,8 +157,27 @@ struct Pending {
     /// survive `last_used_on` being coarse: however late the timestamp lands,
     /// it only moves past this when something other than that one check has
     /// used the copy, and only the broker can.
+    ///
+    /// `None` when Cloudflare hadn't published that check's mark yet, which is
+    /// the case the baseline alone can't carry: the first timestamp to appear
+    /// may still be the check's own. [`verified_at`](Self::verified_at) is the
+    /// floor for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<DateTime<Utc>>,
+    /// When the rotator's check of the copy finished, in seconds since the
+    /// epoch.
+    ///
+    /// Only read when `baseline` is `None`. A `last_used_on` published late
+    /// still carries the moment of the use, so a timestamp at or before this
+    /// is the rotator's own check however long Cloudflare took to show it, and
+    /// only one past it can be the broker's.
+    ///
+    /// `None` in a record written before this was kept, where `at` stands in:
+    /// it is the start of the turn that made the copy, so it is earlier than
+    /// the check by however long the create took, and [`MARGIN`] covers that
+    /// along with the skew between Cloudflare's clock and the rotator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_at: Option<i64>,
     /// What became of the write to Secrets Store.
     #[serde(default)]
     attempt: Attempt,
@@ -508,44 +527,76 @@ async fn settle(
         return Ok(Settled::Void);
     };
 
-    // The handover: the copy's `last_used_on` has moved past what it was when
-    // the rotator checked the copy worked. Nothing but the broker holds the
-    // copy, so nothing else can have moved it.
-    if copy.last_used_on != pending.baseline && copy.last_used_on.is_some() {
-        return Ok(Settled::HandedOver);
-    }
-
     // Whether the broker is still on the very token this was replacing decides
     // what the rest means: a third token says something has happened to the
     // secret that the rotator didn't do.
     let replacing = pending.old_token_id == current_id;
+
+    // Settled on the record before any timestamp is read. The write was never
+    // made, or was refused and said so, so the secret is as it was and the
+    // copy is in no one's hands — which means there is no handover to find,
+    // and whatever `last_used_on` the copy carries can only be the rotator's
+    // own check showing up late. Reading it as a handover would promote a copy
+    // the broker has never held and retire the token it is still on.
+    if pending.attempt == Attempt::Unused {
+        if !replacing {
+            return Ok(Settled::Unsettled);
+        }
+        // Only a copy Cloudflare says is gone lets its record go with it: a
+        // delete that failed would otherwise leave a token with the broker's
+        // permissions and nothing that knew of it. Clearing it up here is what
+        // gets the rotator going again when the discard that should have done
+        // it failed.
+        let gone = discard(
+            client,
+            account_id,
+            &pending.new_token_id,
+            "the swap was given up on",
+        )
+        .await;
+        return Ok(if gone {
+            Settled::Discarded
+        } else {
+            Settled::DiscardFailed
+        });
+    }
+
+    // The handover: the copy has been used past the rotator's own check of it.
+    // Nothing but the broker holds the copy, so nothing else can have done it.
+    if handed_over(pending, copy.last_used_on) {
+        return Ok(Settled::HandedOver);
+    }
+
     match pending.attempt {
         // Secrets Store took the write, so the copy is what it holds; the
         // broker simply hasn't picked it up. Nothing is wrong, and nothing is
         // deleted until it has.
         Attempt::Taken if replacing => Ok(Settled::Propagating),
-        // The write was never made, or was refused and said so, so the secret
-        // is as it was and the copy is in no one's hands. Clearing it up here
-        // is what gets the rotator going again when the discard that should
-        // have done it failed.
-        Attempt::Unused if replacing => {
-            // Only a copy Cloudflare says is gone lets its record go with it:
-            // a delete that failed would otherwise leave a token with the
-            // broker's permissions and nothing that knew of it.
-            let gone = discard(
-                client,
-                account_id,
-                &pending.new_token_id,
-                "the swap was given up on",
-            )
-            .await;
-            Ok(if gone {
-                Settled::Discarded
-            } else {
-                Settled::DiscardFailed
-            })
-        }
         _ => Ok(Settled::Unsettled),
+    }
+}
+
+/// Whether `last_used_on` says the broker has picked the copy up.
+///
+/// The rotator used the copy exactly once, to check it worked. Any use past
+/// that one is the broker's, because nothing else has ever held the copy. What
+/// "past that one" means depends on whether Cloudflare had published the
+/// check's own mark by the time the swap recorded itself:
+///
+/// - It had, so the mark is in hand and anything later than it is somebody
+///   else's.
+/// - It hadn't, so the mark is still to come and the first timestamp to appear
+///   may be it. Only one past the moment the check finished can be the
+///   broker's — `last_used_on` records when the use happened, not when
+///   Cloudflare got round to showing it, so lateness moves the publishing and
+///   not the value.
+fn handed_over(pending: &Pending, last_used_on: Option<DateTime<Utc>>) -> bool {
+    let Some(used) = last_used_on else {
+        return false;
+    };
+    match pending.baseline {
+        Some(baseline) => used > baseline,
+        None => used.timestamp() > pending.verified_at.unwrap_or(pending.at) + MARGIN,
     }
 }
 
@@ -906,13 +957,16 @@ async fn swap(
     }
     // Read back after the check, so the baseline is the timestamp that check
     // left. A copy Cloudflare won't say the last use of leaves `None`, and the
-    // handover is then the first time it says anything at all.
+    // handover is then the first timestamp past `verified_at`: the check's own
+    // mark may still be on its way, and it can only carry a moment at or
+    // before this one.
     let baseline = client
         .accounts_tokens_get(account_id, &new_token_id)
         .await
         .map_err(|err| upstream("tokens.get (the copy)", &err))?
         .result
         .and_then(|token| token.last_used_on);
+    let verified_at = now_secs();
 
     // Written before the secret is patched, so a turn that dies here leaves
     // the next one something to settle.
@@ -921,6 +975,7 @@ async fn swap(
         old_token_id: current.id.clone(),
         at: now,
         baseline,
+        verified_at: Some(verified_at),
         // A turn that stops during the patch leaves a record that doesn't
         // claim to know: a record saying the secret is untouched would have a
         // later turn delete a copy the secret may by then be holding.
@@ -1081,17 +1136,16 @@ fn now_secs() -> i64 {
 /// The state, or a fresh one. A value that can't be read is not overwritten
 /// silently: it fails, because it may name a token nothing else knows about.
 async fn read_state(store: &Storage) -> Result<State, String> {
-    match store.get::<State>(STATE_KEY).await {
-        Ok(Some(state)) => Ok(state),
-        Ok(None) => Ok(State::default()),
-        // The Durable Object hands back the same error for "no such key" as
-        // for a value it couldn't deserialize, so a miss is told from a bad
-        // value by asking for it untyped.
-        Err(why) => match store.get::<serde_json::Value>(STATE_KEY).await {
-            Ok(None) | Err(_) => Ok(State::default()),
-            Ok(Some(_)) => Err(format!("the rotator's state can't be read: {why}")),
-        },
-    }
+    // Only `Ok(None)` is absence: [`Storage::get`] answers that for a key the
+    // object has never held. Everything else that isn't a value — a record
+    // that won't deserialize, a read that didn't happen — is an error, and
+    // reading one as "there is nothing here" would have the turn start from a
+    // fresh record and write over whatever is really there.
+    store
+        .get::<State>(STATE_KEY)
+        .await
+        .map(Option::unwrap_or_default)
+        .map_err(|why| format!("the rotator's state can't be read: {why}"))
 }
 
 async fn write_state(store: &Storage, state: &State) -> Result<(), String> {
@@ -1306,6 +1360,7 @@ mod tests {
                 old_token_id: "old".into(),
                 at: 1_800_000_000,
                 baseline: DateTime::from_timestamp(1_800_000_000, 0),
+                verified_at: Some(1_800_000_002),
                 attempt: Attempt::Taken,
             }),
             retiring: vec![entry("older", Some(1_800_003_600))],
@@ -1335,6 +1390,7 @@ mod tests {
                 old_token_id: "replaced".into(),
                 at: 0,
                 baseline: None,
+                verified_at: None,
                 attempt: Attempt::Unused,
             }),
             retiring: vec![entry("older", None)],
@@ -1345,5 +1401,52 @@ mod tests {
         }
         assert!(!state.accounts_for("orphan"));
         assert!(!State::default().accounts_for("orphan"));
+    }
+
+    /// The handover has to be the broker's use of the copy and not the
+    /// rotator's own check of it, however late Cloudflare publishes either.
+    /// Reading the check as a handover would promote a copy the broker has
+    /// never held, and retire the token it is still serving on.
+    #[test]
+    fn tells_the_brokers_use_of_the_copy_from_its_own() {
+        let verified_at = 1_800_000_002;
+        let swap = |baseline: Option<i64>| Pending {
+            new_token_id: "copy".into(),
+            old_token_id: "replaced".into(),
+            at: 1_800_000_000,
+            baseline: baseline.and_then(|at| DateTime::from_timestamp(at, 0)),
+            verified_at: Some(verified_at),
+            attempt: Attempt::Taken,
+        };
+        let at = |secs: i64| DateTime::from_timestamp(secs, 0);
+
+        // Cloudflare published the check's mark before the swap recorded
+        // itself, so the baseline is exact: that mark is the rotator's, and
+        // anything past it is the broker's.
+        let published = swap(Some(verified_at));
+        assert!(!handed_over(&published, None));
+        assert!(!handed_over(&published, at(verified_at)));
+        assert!(handed_over(&published, at(verified_at + 1)));
+
+        // Cloudflare hadn't published it, so the baseline is `None` and the
+        // first timestamp to appear may still be the check's own. It carries
+        // the moment of the use whenever it lands, so one at or around the
+        // check is the rotator's however many turns later it shows up.
+        let late = swap(None);
+        assert!(!handed_over(&late, None));
+        assert!(!handed_over(&late, at(verified_at)));
+        assert!(!handed_over(&late, at(verified_at + MARGIN)));
+        assert!(handed_over(&late, at(verified_at + MARGIN + 1)));
+
+        // A record from before `verified_at` was kept falls back to the start
+        // of the turn that made the copy, which is earlier than the check by
+        // however long creating it took. Still before the check, so the check
+        // is still excluded.
+        let old_record = Pending {
+            verified_at: None,
+            ..swap(None)
+        };
+        assert!(!handed_over(&old_record, at(verified_at)));
+        assert!(handed_over(&old_record, at(old_record.at + MARGIN + 1)));
     }
 }

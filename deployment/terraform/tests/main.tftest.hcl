@@ -416,6 +416,62 @@ run "local_worker_dir" {
   }
 }
 
+# `worker_dir` is a crate's build directory, so the rotator's is the same leaf
+# under the sibling crate — not a directory under the broker's own build. The
+# fixtures are laid out as the repository is, and a wrong derivation fails the
+# plan outright when `file()` goes looking. Their leaf is `out` rather than
+# `build` only because the repository ignores every `build` directory; that it
+# is carried across at all is half of what this pins.
+run "rotator_built_beside_the_broker" {
+  command = plan
+
+  variables {
+    worker_dir = "tests/fixtures/crates/cloudflare-sts-api/out"
+    token_rotation = {
+      every                = "30d"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = length(data.http.rotator_index_js) == 0 && length(data.http.rotator_index_bg_wasm) == 0
+    error_message = "a local build should skip the rotator's release download too"
+  }
+
+  assert {
+    condition     = anytrue([for m in cloudflare_worker_version.rotator[0].modules : m.name == "index_bg.wasm" && m.content_base64 == filebase64("tests/fixtures/crates/cloudflare-sts-cron/out/index_bg.wasm")])
+    error_message = "the rotator should be uploaded from its own crate's build, not the broker's"
+  }
+
+  # The two are separate builds, so uploading the broker's twice would be the
+  # mistake this is here to catch.
+  assert {
+    condition     = !anytrue([for m in cloudflare_worker_version.rotator[0].modules : m.name == "index_bg.wasm" && m.content_base64 == filebase64("tests/fixtures/crates/cloudflare-sts-api/out/index_bg.wasm")])
+    error_message = "the rotator should not be the broker's build under another name"
+  }
+}
+
+# Naming the rotator's build outright overrides the derivation.
+run "rotator_dir_named_outright" {
+  command = plan
+
+  variables {
+    worker_dir         = "tests/fixtures/worker"
+    rotator_worker_dir = "tests/fixtures/crates/cloudflare-sts-cron/out"
+    token_rotation = {
+      every                = "30d"
+      overlap              = "25h"
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = anytrue([for m in cloudflare_worker_version.rotator[0].modules : m.name == "index_bg.wasm" && m.content_base64 == filebase64("tests/fixtures/crates/cloudflare-sts-cron/out/index_bg.wasm")])
+    error_message = "rotator_worker_dir should be taken as given"
+  }
+}
+
 run "profiles_of_any_shape" {
   command = plan
 

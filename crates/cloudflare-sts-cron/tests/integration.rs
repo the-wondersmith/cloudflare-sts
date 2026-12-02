@@ -402,6 +402,69 @@ async fn keeps_the_record_when_a_discard_fails() {
     );
 }
 
+/// A copy the rotator checked, whose check Cloudflare hadn't published yet,
+/// and a write that was refused: the mark that turns up later is the rotator's
+/// own, and reading it as the broker's would promote a copy the broker has
+/// never held and retire the token it is still serving on.
+#[tokio::test]
+async fn doesnt_take_its_own_check_of_a_copy_for_the_handover() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    {
+        let mut world = world();
+        world.verify_publishes_late = true;
+        world.patch_refuses = true;
+        world.delete_fails = true;
+    }
+
+    // A swap that got as far as checking the copy and no further: the write
+    // was refused, and the copy couldn't be deleted. The copy's `last_used_on`
+    // is still empty, so the record has no baseline to measure against.
+    turn().await;
+
+    let copy_id = {
+        let world = world();
+        assert_eq!(world.tokens.len(), 2, "the copy outlived the failed delete");
+        let copy = world
+            .tokens
+            .values()
+            .find(|token| token.id != old_id)
+            .expect("the copy")
+            .clone();
+        assert!(
+            copy.last_used_on.is_none(),
+            "Cloudflare hasn't published the check yet"
+        );
+        copy.id
+    };
+
+    // Cloudflare catches up, and the copy now carries a `last_used_on` — the
+    // rotator's own check, arriving a turn late. Nothing has held the copy but
+    // the rotator: the write was refused out loud, so the secret never had it.
+    {
+        let mut world = world();
+        world.publishes_the_delayed_use();
+        world.delete_fails = false;
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        !world.tokens.contains_key(&copy_id),
+        "the copy should be settled on the refused write and thrown away, not \
+         taken for one the broker picked up"
+    );
+    assert!(
+        world.tokens.contains_key(&old_id),
+        "and the token the broker is actually on should never go near retirement"
+    );
+    assert_eq!(
+        world.bound().expect("the secret's token").id,
+        old_id,
+        "the broker is still on the token it started with"
+    );
+}
+
 /// Once the rotator has swapped, it knows which token is the broker's from its
 /// own record, so a second token appearing under the prefix no longer makes it
 /// ambiguous.
@@ -427,6 +490,7 @@ async fn remembers_which_token_is_the_brokers_after_a_swap() {
             issued_on: now() - 40 * DAY,
             expires_on: None,
             last_used_on: None,
+            unpublished_use: None,
         };
         world.tokens.insert(stray.id.clone(), stray);
     }

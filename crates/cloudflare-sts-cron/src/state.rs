@@ -11,10 +11,21 @@
 //! second, which a swap exceeds whenever Cloudflare answers quickly. A turn
 //! that couldn't record itself would have to undo itself.
 //!
-//! A Durable Object gives strongly-consistent storage and serializes the
-//! requests to it, so the turn can write as often as it needs to and a second
-//! cron firing can't run a turn beside the first.
+//! A Durable Object gives strongly-consistent storage, so the turn can write
+//! as often as it needs to.
+//!
+//! What it does not give is a turn to itself. A Durable Object's input gates
+//! hold events back around a *storage* operation, not around a `fetch` to
+//! somewhere else, and a turn spends most of its life awaiting Cloudflare's
+//! API. A second cron firing arriving then would be delivered beside the
+//! first, and the two would read one record, make competing copies, and write
+//! over each other. [`Rotator::running`] is what stops that: a turn is already
+//! the whole of what the next one would do, so the second is dropped rather
+//! than queued.
 
+use std::cell::Cell;
+
+use tracing::warn;
 use worker::{
     DurableObject, Env, Request, Response, Result, State as DurableState, durable_object,
     wasm_bindgen,
@@ -31,11 +42,30 @@ pub const INSTANCE: &str = "rotation";
 pub struct Rotator {
     state: DurableState,
     env: Env,
+    /// Set while a turn is running. In memory rather than in storage: it is
+    /// asking whether *this* object is in the middle of a turn right now, and
+    /// a flag that outlived the turn — a Worker killed mid-flight, an object
+    /// evicted — would jam the rotator for good.
+    running: Cell<bool>,
+}
+
+/// Clears [`Rotator::running`] however the turn leaves: returned, errored, or
+/// dropped.
+struct Running<'a>(&'a Cell<bool>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl DurableObject for Rotator {
     fn new(state: DurableState, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            running: Cell::new(false),
+        }
     }
 
     /// One turn, poked by the cron.
@@ -56,6 +86,18 @@ impl DurableObject for Rotator {
             self.state.storage().delete_all().await?;
             return Response::ok("reset");
         }
+
+        // One turn at a time. The one already running will do everything this
+        // one would, so there is nothing to wait for and nothing lost.
+        if self.running.replace(true) {
+            warn!(
+                event = "rotation.overlapped",
+                message = "a turn was already running, so this cron firing was dropped; \
+                           the turn in flight does the same work",
+            );
+            return Response::ok("busy");
+        }
+        let _running = Running(&self.running);
 
         let config = match Config::load(&self.env) {
             Ok(config) => config,

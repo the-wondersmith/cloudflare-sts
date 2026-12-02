@@ -116,7 +116,7 @@ variable "rotator_worker_name" {
 
 variable "rotator_worker_dir" {
   type        = string
-  description = "Path to a locally built rotator: a directory with index.js and index_bg.wasm, as worker-build --release writes them. Deploys it instead of downloading a release. Defaults to worker_dir's sibling when worker_dir is set."
+  description = "Path to a locally built rotator: a directory with index.js and index_bg.wasm, as worker-build --release writes them. Deploys it instead of downloading a release. Defaults, when worker_dir is set, to the same build directory under the sibling crate: a worker_dir of .../crates/cloudflare-sts-api/build makes this .../crates/cloudflare-sts-cron/build."
   default     = null
 }
 

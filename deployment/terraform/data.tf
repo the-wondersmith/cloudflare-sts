@@ -70,9 +70,14 @@ locals {
   # A local build of the broker implies a local build of the rotator beside it,
   # unless one is named: the two ship from one release, so a local broker with
   # a downloaded rotator is almost always a mistake.
+  #
+  # `worker_dir` is a crate's build directory — `<repo>/crates/cloudflare-sts-api/build`
+  # is what the README builds — so the rotator's is the same leaf under the
+  # sibling crate. Taking the leaf from `worker_dir` rather than hard-coding
+  # `build` keeps the two in step for anyone who copies the artifacts elsewhere.
   rotator_dir = (
     var.rotator_worker_dir != null ? var.rotator_worker_dir :
-    var.worker_dir != null ? "${dirname(var.worker_dir)}/cloudflare-sts-cron" :
+    var.worker_dir != null ? "${dirname(dirname(var.worker_dir))}/cloudflare-sts-cron/${basename(var.worker_dir)}" :
     null
   )
 

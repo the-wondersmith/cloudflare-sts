@@ -348,6 +348,17 @@ cd crates/cloudflare-sts-api
 worker-build --release   # worker_dir = ".../crates/cloudflare-sts-api/build"
 ```
 
+With `token_rotation` set, build the rotator too. `rotator_worker_dir` defaults
+to the same build directory under the sibling crate — `worker_dir` of
+`.../crates/cloudflare-sts-api/build` makes it
+`.../crates/cloudflare-sts-cron/build` — so a pair built in place needs nothing
+said about it:
+
+```sh
+cd crates/cloudflare-sts-cron
+worker-build --release
+```
+
 ## Inputs
 
 | Variable | Required | Default | Description |
@@ -367,7 +378,7 @@ worker-build --release   # worker_dir = ".../crates/cloudflare-sts-api/build"
 | `worker_compatibility_date` | no | `2026-08-15` | Workers compatibility date. |
 | `token_rotation` | no | `null` | Roll the broker's Cloudflare token on a period, with a second cron-only Worker. `{ every?, overlap?, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
 | `rotator_worker_name` | no | `cloudflare-sts-cron` | Worker script name for the rotator. |
-| `rotator_worker_dir` | no | beside `worker_dir` | A local build of the rotator to deploy instead of a release. |
+| `rotator_worker_dir` | no | the same build directory under `cloudflare-sts-cron` | A local build of the rotator to deploy instead of a release. |
 | `rotator_state_backend` | no | `sqlite` | Storage backend for the rotator's Durable Object class: `sqlite` or `key_value`. Fixed at the first apply. See [State backend](#state-backend). |
 
 ## Rotating the broker's token
