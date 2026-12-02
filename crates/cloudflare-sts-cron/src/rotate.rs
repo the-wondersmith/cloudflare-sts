@@ -297,6 +297,7 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
     }
 
     // Which token the broker holds. Everything below turns on it.
+    let adopting = state.current.is_none();
     let current_id = match identify(&mut state, &mine, &prefix) {
         Ok(id) => id,
         Err(why) => {
@@ -304,6 +305,15 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
             return Ok(());
         }
     };
+    // Nothing was remembered, so that was settled by name. Written down before
+    // anything else happens, and not left to whatever the turn does next: most
+    // turns do nothing — the token isn't due — and a record that didn't say
+    // would have every one of them ask the names again. The names are the one
+    // claim on a token that something outside the rotator can change, and
+    // `rotation.adopted` has already said the rotator is taking this one on.
+    if adopting {
+        write_state(store, &state).await?;
+    }
     let by_id = |id: &str| mine.iter().find(|token| token.id == id).cloned();
 
     // A swap that didn't finish. Until it's settled nothing else happens:

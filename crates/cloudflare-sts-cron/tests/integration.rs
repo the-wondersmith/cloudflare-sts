@@ -518,6 +518,43 @@ async fn doesnt_take_its_own_check_of_a_copy_for_the_handover() {
     );
 }
 
+/// Adopting the broker's token is a decision, and `rotation.adopted` says so
+/// out loud — so it has to be written down there and then. Most turns do
+/// nothing at all, the token not being due, and a record that only said after
+/// the first swap would have every one of those turns ask the names again.
+#[tokio::test]
+async fn writes_down_which_token_is_the_brokers_the_turn_it_decides() {
+    start().await;
+    // A token nowhere near due: the turn adopts it and stops.
+    let old_id = world().ready(now() - DAY);
+
+    turn().await;
+
+    assert!(
+        world().calls("POST", "tokens").is_empty(),
+        "nothing is due, so nothing should be created"
+    );
+
+    // The name stops matching the prefix — a rename, or the broker moved — and
+    // the token comes due. Only a record of the adoption can carry it across.
+    {
+        let mut world = world();
+        let token = world.tokens.get_mut(&old_id).expect("the broker's token");
+        token.name = "something-else-entirely".into();
+        token.issued_on = now() - 40 * DAY;
+    }
+
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.calls("POST", "tokens").len(),
+        1,
+        "the rotator should still know which token is the broker's, and roll it"
+    );
+    assert_eq!(world.tokens.len(), 2, "the copy and the token it replaces");
+}
+
 /// Once the rotator has swapped, it knows which token is the broker's from its
 /// own record, so a second token appearing under the prefix no longer makes it
 /// ambiguous.
