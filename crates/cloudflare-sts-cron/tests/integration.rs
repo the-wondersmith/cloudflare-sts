@@ -349,32 +349,65 @@ async fn replaces_a_token_that_is_about_to_expire() {
     );
 }
 
-/// A copy whose create was answered but whose record was lost is collected by
+/// A copy whose create was answered but whose answer was lost is collected by
 /// name, not left as a token with the broker's permissions that nothing knows
-/// about.
+/// about. The name written down before the create is the only thing that can
+/// find it, since the rotator never learnt its ID.
 #[tokio::test]
 async fn sweeps_a_copy_no_record_accounts_for() {
     start().await;
     let old_id = world().ready(now() - 40 * DAY);
 
-    // A swap that gets as far as creating the copy, then can't write.
-    world().patch_status = Some(500);
+    // The create lands and the answer doesn't, so the account holds a token
+    // the rotator made and cannot name by ID.
+    world().create_unanswered = true;
     turn().await;
-    world().patch_status = None;
+    world().create_unanswered = false;
 
-    // The broker picks up nothing; the old token stays bound. Let the swap
-    // settle and confirm the account is left with exactly what the state
-    // accounts for.
-    world().tokens.get_mut(&old_id).expect("there").last_used_on = Some(now());
+    let orphan_id = {
+        let world = world();
+        assert_eq!(
+            world.calls("POST", "tokens").len(),
+            1,
+            "a copy should have been asked for"
+        );
+        assert_eq!(
+            world.tokens.len(),
+            2,
+            "and made, whatever the rotator was told"
+        );
+        world
+            .tokens
+            .values()
+            .find(|token| token.id != old_id)
+            .expect("the orphan")
+            .id
+            .clone()
+    };
+
     turn().await;
 
     let world = world();
-    for token in world.mine() {
-        assert!(
-            token.id == old_id || world.tokens.contains_key(&token.id),
-            "every token under the prefix should be one the rotator accounts for"
-        );
-    }
+    assert!(
+        !world.tokens.contains_key(&orphan_id),
+        "the orphan should be deleted: nothing else knows it exists"
+    );
+    assert!(
+        !world.calls("DELETE", &orphan_id).is_empty(),
+        "and deleted by the sweep, rather than never created in the first place"
+    );
+    assert!(
+        world.tokens.contains_key(&old_id),
+        "the broker's token must survive the sweep"
+    );
+    // With the orphan gone the turn carries on and rolls the token that was
+    // due all along, so the secret holds the copy now rather than what it
+    // started with. What the sweep must not have done is leave the secret
+    // naming something the account no longer has.
+    let bound = world
+        .bound()
+        .expect("the secret should hold a token the account still has");
+    assert_ne!(bound.id, orphan_id, "and never the one it swept");
 }
 
 /// The secret the settings name doesn't exist: nothing is created, and the

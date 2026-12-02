@@ -160,6 +160,10 @@ pub struct World {
     pub delete_fails: bool,
     /// Refuse token creation.
     pub create_fails: bool,
+    /// Mint the token and then answer `500`: a create that happened and whose
+    /// answer never came back, which is the one way the rotator can be left
+    /// with a copy no record names.
+    pub create_unanswered: bool,
     /// Record what a `tokens/verify` uses without publishing it, so a copy
     /// comes back with no `last_used_on` at all until the test says otherwise.
     pub verify_publishes_late: bool,
@@ -465,6 +469,11 @@ async fn cloudflare(
             unpublished_use: None,
         };
         world.tokens.insert(id.clone(), token);
+        if world.create_unanswered {
+            // The token exists; the caller just never finds out. All the
+            // rotator is left with is the name it wrote down beforehand.
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "create answered nothing");
+        }
         return ok(json!({ "id": id, "value": value, "status": "active" }));
     }
 
