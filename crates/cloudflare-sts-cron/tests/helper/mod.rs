@@ -170,6 +170,9 @@ pub struct World {
     /// Record what a `tokens/verify` uses without publishing it, so a copy
     /// comes back with no `last_used_on` at all until the test says otherwise.
     pub verify_publishes_late: bool,
+    /// Answer the token listing `200` with a null `result`: an answer with
+    /// nothing in it, which is not the same as an account with no tokens.
+    pub list_says_nothing: bool,
     /// How many tokens the stand-in has minted, for unique IDs.
     pub minted: usize,
 }
@@ -441,6 +444,11 @@ async fn cloudflare(
 
     // GET /tokens — the account's tokens, paged.
     if method == Method::GET && path == format!("{acct}/tokens") {
+        if world.list_says_nothing {
+            // `200 {"success": true, "result": null}`. Not an account with no
+            // tokens — an answer with nothing in it.
+            return ok(Value::Null);
+        }
         let page: usize = query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
         let per: usize = query
             .get("per_page")

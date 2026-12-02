@@ -684,6 +684,68 @@ async fn writes_down_which_token_is_the_brokers_the_turn_it_decides() {
     assert_eq!(world.tokens.len(), 2, "the copy and the token it replaces");
 }
 
+/// A listing that comes back with nothing in it says nothing about what the
+/// account holds. Reading it as "no tokens" lets a turn conclude that a copy
+/// it can't see has been deleted — and voiding a swap on that forgets a copy
+/// that may be exactly what the secret holds, leaving a token with the
+/// broker's permissions and nothing anywhere that knows of it.
+#[tokio::test]
+async fn doesnt_read_an_empty_answer_as_an_empty_account() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    world().patch_status = Some(500);
+
+    // A swap in flight that only the record can settle.
+    turn().await;
+
+    let copy_id = {
+        let world = world();
+        assert_eq!(world.tokens.len(), 2, "the copy and the token it replaces");
+        world
+            .tokens
+            .values()
+            .find(|token| token.id != old_id)
+            .expect("the copy")
+            .id
+            .clone()
+    };
+    assert_eq!(
+        record().await["pending"]["new_token_id"],
+        copy_id,
+        "the swap is recorded"
+    );
+
+    // Cloudflare answers the listing with nothing at all.
+    world().list_says_nothing = true;
+    turn().await;
+
+    let seen = record().await;
+    assert_eq!(
+        seen["pending"]["new_token_id"], copy_id,
+        "the swap must survive a listing that couldn't say whether the copy exists: {seen}"
+    );
+
+    // And when the listing works again, the turn settles it as it would have.
+    world().list_says_nothing = false;
+    turn().await;
+
+    let seen = record().await;
+    assert_eq!(
+        seen["pending"]["new_token_id"], copy_id,
+        "still unsettled, the write never having been answered: {seen}"
+    );
+    let world = world();
+    assert!(
+        world.tokens.contains_key(&copy_id),
+        "the copy is still tracked, not orphaned"
+    );
+    assert_eq!(
+        world.calls("POST", "tokens").len(),
+        1,
+        "and no second copy was made on the strength of a forgotten swap"
+    );
+}
+
 /// Once the rotator has swapped, it knows which token is the broker's from its
 /// own record, so a second token appearing under the prefix no longer makes it
 /// ambiguous.

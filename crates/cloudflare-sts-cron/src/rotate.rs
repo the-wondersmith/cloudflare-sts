@@ -302,6 +302,10 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
     // the invocation's subrequest budget.
     let mut mine = Vec::new();
     for page in 1.. {
+        // A page with no `result` is not a page with no tokens. Reading it as
+        // one would have the turn conclude that tokens it can't see are gone,
+        // and the things it does about that are deletions and the forgetting
+        // of records.
         let tokens = client
             .accounts_tokens_list_builder(account_id)
             .page(page as f64)
@@ -311,7 +315,7 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
             .await
             .map_err(|err| upstream("tokens.list", &err))?
             .result
-            .unwrap_or_default();
+            .ok_or("Cloudflare: tokens.list returned nothing")?;
         let count = tokens.len();
         for token in tokens.into_iter().filter_map(Token::from) {
             // The prefix carries the broker's host, so another deployment's
@@ -364,6 +368,23 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
         write_state(store, &state).await?;
     }
     let by_id = |id: &str| mine.iter().find(|token| token.id == id).cloned();
+
+    // A listing without the token the rotator believes is the broker's is not
+    // one anything can be concluded from — least of all that some *other*
+    // token it also doesn't have has been deleted. Checked before the pending
+    // swap is settled, because settling is where that conclusion gets drawn:
+    // a copy absent from a listing reads as a swap that never took, and
+    // voiding it forgets a copy that may be exactly what the secret holds,
+    // leaving a token with the broker's permissions and nothing tracking it.
+    if by_id(&current_id).is_none() {
+        warn!(
+            event = "rotation.skipped",
+            token_id = %current_id,
+            message = "the token the broker holds isn't among the account's tokens, so nothing \
+                       was judged from a listing that doesn't have it",
+        );
+        return Ok(());
+    }
 
     // A swap that didn't finish. Until it's settled nothing else happens:
     // there's an extra token about, and which one the broker holds isn't
@@ -489,14 +510,15 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
         return Ok(());
     }
 
+    // Resolved again rather than carried down from the guard above, because a
+    // handover settled since then moves `current_id` to the copy. The copy is
+    // necessarily in the listing — the handover was read off it — so this is
+    // belt and braces, and answers with the same restraint if it ever isn't.
     let Some(current) = by_id(&current_id) else {
-        // Identified from the state, but not in the listing: it was deleted
-        // out from under the rotator. Nothing is touched; the next turn
-        // identifies again from the names.
         warn!(
             event = "rotation.skipped",
             token_id = %current_id,
-            message = "the token the broker holds isn't in the account's tokens any more",
+            message = "the token the broker holds isn't among the account's tokens",
         );
         return Ok(());
     };
