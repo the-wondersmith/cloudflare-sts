@@ -345,6 +345,24 @@ pub async fn record() -> Value {
     serde_json::from_str(&body).unwrap_or_else(|why| panic!("state isn't JSON: {why}: {body}"))
 }
 
+/// Puts a record in place before a turn, over the same `stand-ins` handler.
+///
+/// For the states wall clock stands in the way of: a replaced token's window
+/// is a full overlap long, so a test can't wait one out, and the rotator takes
+/// its floor from its own clock rather than anything the stand-in can say.
+pub async fn seed(record: Value) -> Value {
+    let response = reqwest::Client::new()
+        .post(format!("{ROTATOR}/seed"))
+        .body(record.to_string())
+        .send()
+        .await
+        .expect("the rotator answers");
+    let status = response.status();
+    let body = response.text().await.expect("a body");
+    assert!(status.is_success(), "the record should be seeded: {body}");
+    record
+}
+
 /// One turn of the cron.
 ///
 /// Asserts the rotator actually reached the stand-in. Without that, a stand-in

@@ -1298,6 +1298,22 @@ pub async fn record(store: &Storage) -> String {
         .map_or_else(|| "{}".to_string(), |value| value.to_string())
 }
 
+/// Puts a record in place, so a test can start a turn from a state a swap
+/// only reaches after a day of wall clock — a replaced token whose window has
+/// run out being the one that matters, since the window is a full overlap
+/// long and nothing can wind the clock on.
+///
+/// Parsed through [`State`] rather than written as raw JSON, so a test can't
+/// seed a shape the rotator would never write.
+///
+/// Only in a `stand-ins` build, like [`record`].
+#[cfg(feature = "stand-ins")]
+pub async fn seed(store: &Storage, json: &str) -> Result<(), String> {
+    let state: State =
+        serde_json::from_str(json).map_err(|why| format!("that isn't a record: {why}"))?;
+    write_state(store, &state).await
+}
+
 fn describe(state: &State) -> String {
     let mut parts = Vec::new();
     if state.pending.is_some() {

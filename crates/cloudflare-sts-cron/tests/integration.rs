@@ -746,6 +746,75 @@ async fn doesnt_read_an_empty_answer_as_an_empty_account() {
     );
 }
 
+/// The far end of a retirement: a replaced token whose window has run out is
+/// deleted, and its entry goes with it.
+///
+/// Seeded rather than played out, because the window is a full overlap long —
+/// 25 hours — and the rotator takes its floor from its own clock, so no amount
+/// of arranging the stand-in gets a scenario there. What the earlier tests
+/// cover is a token *not* being deleted while it drains; this is the other
+/// side, and without it nothing checks that `retiring` is ever emptied.
+#[tokio::test]
+async fn deletes_a_replaced_token_once_its_window_has_run_out() {
+    start().await;
+    // The token the broker is on, nowhere near due, so the turn has nothing
+    // else to do.
+    let bound_id = world().ready(now() - DAY);
+
+    // The one being retired: quiet since long before its window closed.
+    let retired_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2".to_string();
+    {
+        let mut world = world();
+        let token = StoredToken {
+            id: retired_id.clone(),
+            name: format!("{PREFIX}replaced"),
+            value: "replaced-token-value".into(),
+            policies: serde_json::json!([]),
+            condition: None,
+            issued_on: now() - 60 * DAY,
+            expires_on: None,
+            last_used_on: Some(now() - 40 * HOUR),
+            unpublished_use: None,
+        };
+        world.tokens.insert(retired_id.clone(), token);
+    }
+
+    seed(serde_json::json!({
+        "current": bound_id,
+        "target": { "store_id": STORE_ID, "name": SECRET_NAME },
+        "retiring": [{ "token_id": retired_id, "delete_after": now() - HOUR }],
+    }))
+    .await;
+
+    turn().await;
+
+    let seen = record().await;
+    assert!(
+        seen["retiring"]
+            .as_array()
+            .is_none_or(|entries| entries.is_empty()),
+        "the entry should go with the token it was about: {seen}"
+    );
+    assert_eq!(
+        seen["current"], bound_id,
+        "and the broker's token is untouched: {seen}"
+    );
+
+    let world = world();
+    assert!(
+        !world.tokens.contains_key(&retired_id),
+        "the replaced token should be deleted once its window has run out"
+    );
+    assert!(
+        !world.calls("DELETE", &retired_id).is_empty(),
+        "and deleted by this turn, not absent for some other reason"
+    );
+    assert!(
+        world.tokens.contains_key(&bound_id),
+        "the token the broker is on is never deleted"
+    );
+}
+
 /// Once the rotator has swapped, it knows which token is the broker's from its
 /// own record, so a second token appearing under the prefix no longer makes it
 /// ambiguous.

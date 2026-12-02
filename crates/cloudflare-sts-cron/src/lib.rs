@@ -68,6 +68,14 @@ async fn turn(env: &Env) -> std::result::Result<String, String> {
 
 /// Hands the Durable Object a request and returns what it said.
 async fn poke(env: &Env, url: &str) -> std::result::Result<String, String> {
+    poke_with(env, url, None).await
+}
+
+async fn poke_with(
+    env: &Env,
+    url: &str,
+    body: Option<String>,
+) -> std::result::Result<String, String> {
     let namespace = config::state_namespace(env)
         .map_err(|why| format!("{} isn't bound: {why}", config::STATE_BINDING))?;
     let stub = namespace
@@ -75,10 +83,17 @@ async fn poke(env: &Env, url: &str) -> std::result::Result<String, String> {
         .and_then(|id| id.get_stub())
         .map_err(|why| format!("the rotator's state can't be reached: {why}"))?;
 
-    let mut response = stub
-        .fetch_with_str(url)
-        .await
-        .map_err(|why| format!("the turn couldn't be run: {why}"))?;
+    let mut response = match body {
+        None => stub.fetch_with_str(url).await,
+        Some(body) => {
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post).with_body(Some(body.into()));
+            let request = Request::new_with_init(url, &init)
+                .map_err(|why| format!("the request couldn't be made: {why}"))?;
+            stub.fetch_with_request(request).await
+        }
+    }
+    .map_err(|why| format!("the turn couldn't be run: {why}"))?;
 
     let status = response.status_code();
     let body = response.text().await.unwrap_or_default();
@@ -96,18 +111,23 @@ async fn poke(env: &Env, url: &str) -> std::result::Result<String, String> {
 /// without `stand-ins` and exports no `fetch` handler at all, so the rotator
 /// has no public surface whatever its routes would be.
 ///
-/// `/state` reads the record back and anything else clears it, which is how a
-/// test starts a scenario from nothing and then checks what the turn believes.
-/// The tests drive everything else through the cron.
+/// `/state` reads the record back, `/seed` puts one in place, and anything
+/// else clears it — so a test can start a scenario from nothing, or from a
+/// state that would otherwise take a day of wall clock to reach, and then
+/// check what the turn believes. The tests drive everything else through the
+/// cron.
 #[cfg(feature = "stand-ins")]
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let url = if req.path().ends_with("/state") {
-        "https://rotation/state"
+async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let outcome = if req.path().ends_with("/state") {
+        poke(&env, "https://rotation/state").await
+    } else if req.path().ends_with("/seed") {
+        let body = req.text().await?;
+        poke_with(&env, "https://rotation/seed", Some(body)).await
     } else {
-        "https://rotation/reset"
+        poke(&env, "https://rotation/reset").await
     };
-    match poke(&env, url).await {
+    match outcome {
         Ok(said) => Response::ok(said),
         Err(why) => Response::error(why, 500),
     }
