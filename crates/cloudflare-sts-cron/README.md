@@ -66,6 +66,49 @@ deployments in one account out of each other's tokens.
 Then set `token_rotation` in the Terraform module; see
 `deployment/terraform/README.md`.
 
+### Checking it against your own account
+
+The tests here run against a stand-in for Cloudflare's API, written to the
+behaviour documented and observed. They establish that the rotator does the
+right thing given an API that behaves that way; they can't establish that your
+account's does. Two things are worth confirming before the first rotation
+comes round, because both are load-bearing and neither is contractual.
+
+**That `last_used_on` moves for your traffic.** The handover rests entirely on
+it: the rotator decides the broker has picked a copy up when the copy's
+`last_used_on` passes its own check of it, and decides a replaced token has
+gone quiet the same way. Note the broker token's last-used time in the
+dashboard, send a request through the broker, and look again. If it doesn't
+move, nothing is damaged — the rotator will log `rotation.waiting` and delete
+nothing — but rotation never completes, and you will be looking at a swap that
+sits in flight for ever.
+
+Cloudflare's schema says only "Last time the token was used", with nothing
+about how promptly. Everything here is measured in hours, so lag of minutes
+doesn't matter; lag of days would.
+
+**That the rotator's token can grant what the broker's holds.** A token can't
+create one with permissions it lacks. The rotator only finds this out at the
+`tokens.create`, which is the first thing a rotation does — so a rotator token
+that is too narrow shows up as `rotation.failed` on the first turn a rotation
+is due, which may be a month after you switched it on. Nothing is broken when
+it does: the copy is never made, the broker's token is untouched, and the turn
+is retried hourly. It is still better found on purpose.
+
+The first turn after switching on tells you the rest. Watch for:
+
+| What you see | What it means |
+| --- | --- |
+| `rotation.adopted` naming your token | The rename took. This is the one it will roll. |
+| `rotation.unidentified` | It isn't sure which token is the broker's, and has touched nothing. The message carries the prefix to rename to. |
+| `rotation.skipped` | It knows which token is the broker's, but can't act: Cloudflare won't say when it was issued, or it isn't in the account's listing at all. The `message` says which. |
+| `rotation.done` with `outstanding: nothing` | Adopted, nothing due, nothing in flight. The steady state. |
+
+Rotation itself first happens `every` after the token was issued, not after
+you switch the rotator on, so a token already older than `every` rolls on the
+first turn. That is the turn to watch: `rotation.started`, `rotation.swapped`,
+then `rotation.handover` on a later turn, then `rotation.retired`.
+
 ## How it rolls the token
 
 It **replaces** the token rather than rolling the value in place.
@@ -175,7 +218,7 @@ Every line is JSON, with `event` naming what happened.
 | `rotation.expiry_dropped` | The token being replaced had an expiry; its replacement doesn't. |
 | `rotation.unrecorded` | The swap succeeded but recording it didn't. The next turn settles it. |
 | `rotation.overlapped` | A cron firing arrived while a turn was running, and was dropped. |
-| `rotation.skipped` | Nothing to judge the token's age by. |
+| `rotation.skipped` | The turn knows which token is the broker's and can't act on it: Cloudflare said nothing to judge its age by, or it isn't in the account's listing. |
 
 ## Limitations
 
