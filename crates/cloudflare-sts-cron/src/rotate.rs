@@ -296,9 +296,12 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
         }
     }
 
-    // Which token the broker holds. Everything below turns on it.
+    // Which token the broker holds. Everything below turns on it, and a
+    // handover settled below moves it: the rest of the turn has to be talking
+    // about the token the broker is on now, not the one it was on when the
+    // turn started.
     let adopting = state.current.is_none();
-    let current_id = match identify(&mut state, &mine, &prefix) {
+    let mut current_id = match identify(&mut state, &mine, &prefix) {
         Ok(id) => id,
         Err(why) => {
             error!(event = "rotation.unidentified", message = %why);
@@ -338,6 +341,12 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
                                draining",
                 );
                 state.current = Some(pending.new_token_id.clone());
+                // The rest of the turn is about the copy now. Leaving this as
+                // the token that was just replaced would have `retire` find it
+                // bound, say the broker is on it again and that `target` must
+                // name the wrong secret — and hold off draining it for a turn
+                // on the strength of that.
+                current_id = pending.new_token_id.clone();
                 state.retiring.push(Retiring {
                     token_id: pending.old_token_id.clone(),
                     delete_after: None,

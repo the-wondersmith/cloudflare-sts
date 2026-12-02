@@ -141,15 +141,17 @@ async fn rolls_a_due_token_and_retires_the_one_it_replaced() {
             .last_used_on = Some(now() - 30 * HOUR);
     }
 
-    // Turn three: the handover is seen, and the replaced token starts
-    // draining. Turn four deletes it, now that it has been quiet long enough.
-    turn().await;
+    // Turn three: the handover is seen, and the token it replaced has been
+    // quiet for longer than the overlap already — so it goes on this turn.
+    // Waiting for a fourth would mean the turn was still calling the replaced
+    // token the bound one after promoting the copy.
     turn().await;
 
     let world = world();
     assert!(
         !world.tokens.contains_key(&old_id),
-        "the replaced token should be deleted once it has gone quiet"
+        "the replaced token should be deleted on the turn its handover is seen, \
+         having gone quiet long before"
     );
     assert!(
         world.tokens.contains_key(&new_id),
