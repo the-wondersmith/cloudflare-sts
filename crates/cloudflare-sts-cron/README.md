@@ -56,6 +56,13 @@ finds no match, or more than one it can't account for, it changes nothing and
 says so. It will not guess: guessing wrong means copying the wrong token into
 the broker's secret.
 
+The name settles the question once. After that the record names IDs, and a
+token it accounts for stays the rotator's whatever it is called — so a rename,
+or moving the broker to another hostname and changing the prefix with it,
+doesn't lose track of the token in use or of a swap in flight. The prefix still
+has to be right for a rotator starting from nothing, and for keeping two
+deployments in one account out of each other's tokens.
+
 Then set `token_rotation` in the Terraform module; see
 `deployment/terraform/README.md`.
 

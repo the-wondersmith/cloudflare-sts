@@ -273,14 +273,21 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
         let count = tokens.len();
         for token in tokens.into_iter().filter_map(Token::from) {
             // The prefix carries the broker's host, so another deployment's
-            // tokens in the same account are not this one's to touch. A copy
-            // the creation intent names counts too, whatever its name would
-            // otherwise say: the rotator wrote that name down itself.
+            // tokens in the same account are not this one's to touch.
+            //
+            // A name is the weakest claim on a token, though, and the only one
+            // anything outside the rotator can change. The record names IDs
+            // outright, so a token it already accounts for is the rotator's
+            // whatever it is called now — which is what carries the tokens it
+            // knows about across a rename, or across a change of the broker's
+            // hostname and so of the prefix itself. A copy the creation intent
+            // names counts for the same reason: the rotator wrote that name
+            // down itself.
             let intended = state
                 .creating
                 .as_ref()
                 .is_some_and(|it| it.name == token.name);
-            if intended || token.name.starts_with(&prefix) {
+            if intended || state.accounts_for(&token.id) || token.name.starts_with(&prefix) {
                 mine.push(token);
             }
         }

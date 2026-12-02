@@ -240,6 +240,59 @@ async fn keeps_both_tokens_when_the_write_cant_be_told() {
     );
 }
 
+/// A token's name is the weakest claim on it, and the only one anything
+/// outside the rotator can change: renaming one, or moving the broker to
+/// another hostname and so changing the prefix the name is derived from, takes
+/// it out of the listing the turn works from. The record names IDs outright,
+/// so a token it already accounts for has to survive that — or a swap in
+/// flight is read as a copy that no longer exists, and the turn goes on to
+/// make a third token while the second is still out there.
+#[tokio::test]
+async fn keeps_the_tokens_it_knows_about_when_their_names_change() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    world().patch_status = Some(500);
+
+    // A swap that can't be told either way, so the record keeps both.
+    turn().await;
+
+    let copy_id = {
+        let world = world();
+        assert_eq!(world.tokens.len(), 2, "the copy and the token it replaces");
+        world
+            .tokens
+            .values()
+            .find(|token| token.id != old_id)
+            .expect("the copy")
+            .id
+            .clone()
+    };
+
+    // The copy stops matching the prefix: a rename, or the broker moved and
+    // the prefix moved with it. Its ID is unchanged, and the record holds the
+    // ID.
+    world().tokens.get_mut(&copy_id).expect("the copy").name = "something-else-entirely".into();
+
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.tokens.contains_key(&copy_id),
+        "the copy is still the rotator's, whatever it is called now"
+    );
+    assert_eq!(
+        world.tokens.len(),
+        2,
+        "the swap should still be unsettled, not voided and started over: \
+         voiding it mints a third token and abandons the second"
+    );
+    assert_eq!(
+        world.calls("POST", "tokens").len(),
+        1,
+        "and no second copy should have been created"
+    );
+}
+
 /// Cloudflare fills in a policy's `id` and names its permission groups; a
 /// create that hands those back is one it refuses. The stand-in refuses it
 /// the same way, so a regression here fails rather than passing quietly.
