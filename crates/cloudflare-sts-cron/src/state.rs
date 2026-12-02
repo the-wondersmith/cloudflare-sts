@@ -31,7 +31,11 @@ use worker::{
     wasm_bindgen,
 };
 
-use crate::{cloudflare::Api, config::Config, rotate::rotate};
+use crate::{
+    cloudflare::Api,
+    config::Config,
+    rotate::{outstanding, rotate},
+};
 
 /// The one instance. The rotator's state is a single record, so there is
 /// nothing to shard and a fixed name keeps every turn on the same object.
@@ -95,7 +99,7 @@ impl DurableObject for Rotator {
                 message = "a turn was already running, so this cron firing was dropped; \
                            the turn in flight does the same work",
             );
-            return Response::ok("busy");
+            return Response::ok("not run: a turn was already running");
         }
         let _running = Running(&self.running);
 
@@ -108,7 +112,14 @@ impl DurableObject for Rotator {
             Err(why) => return Response::error(why, 500),
         };
         match rotate(&self.state.storage(), &api, config.rotation()).await {
-            Ok(()) => Response::ok("done"),
+            // What the record still has in flight, which is what the cron
+            // logs. A reading that can't be had is not a turn that failed:
+            // the turn is over and whatever it did stands.
+            Ok(()) => Response::ok(
+                outstanding(&self.state.storage())
+                    .await
+                    .unwrap_or_else(|_| "unknown: the record couldn't be read back".into()),
+            ),
             Err(why) => Response::error(why, 500),
         }
     }

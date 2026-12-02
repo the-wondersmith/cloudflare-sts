@@ -158,7 +158,7 @@ Every line is JSON, with `event` naming what happened.
 
 | Event | Meaning |
 | --- | --- |
-| `rotation.done` | The turn finished. |
+| `rotation.done` | The turn finished, with `outstanding` saying what the record still holds: `nothing`, or some of a swap in flight, a copy being made, and tokens draining. A turn that swapped finishes with the swap outstanding, so this is what says whether the rotator is between swaps — the event alone doesn't. |
 | `rotation.failed` | The turn didn't, with `message`. Nothing was left broken. |
 | `rotation.unidentified` | Which token is the broker's can't be told. Nothing was touched; the message carries the prefix to rename to. |
 | `rotation.adopted` | A token the rotator has taken responsibility for — the broker's, found by name, or a stray it made earlier. |

@@ -52,13 +52,18 @@ fn start() {
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     match turn(&env).await {
-        Ok(()) => info!(event = "rotation.done"),
+        // `outstanding` is what the record still has in flight now the turn is
+        // over. A turn that swapped finishes with the swap outstanding — the
+        // handover is still to come — so "the turn finished" on its own never
+        // meant "the rotator is between swaps", and anything that has to wait
+        // for a quiet moment needs this rather than the event alone.
+        Ok(outstanding) => info!(event = "rotation.done", outstanding = %outstanding),
         Err(why) => error!(event = "rotation.failed", message = %why),
     }
 }
 
-async fn turn(env: &Env) -> std::result::Result<(), String> {
-    poke(env, "https://rotation/turn").await.map(|_| ())
+async fn turn(env: &Env) -> std::result::Result<String, String> {
+    poke(env, "https://rotation/turn").await
 }
 
 /// Hands the Durable Object a request and returns what it said.

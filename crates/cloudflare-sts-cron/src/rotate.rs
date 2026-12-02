@@ -1181,6 +1181,39 @@ async fn write_state(store: &Storage, state: &State) -> Result<(), String> {
         .map_err(|why| format!("the rotator's state can't be written: {why}"))
 }
 
+/// What the record still has in flight, in a few words, for the `rotation.done`
+/// line that closes a turn.
+///
+/// A turn that swapped ends with the swap outstanding: the handover is still
+/// to come, and the record is what will settle it. So the turn finishing has
+/// never said the rotator is between swaps, and `rotation.waiting` doesn't
+/// appear until a handover is hours overdue. Anything that needs a quiet
+/// moment — deleting the Durable Object's namespace to change its backend is
+/// the one that comes up — has to read this.
+pub async fn outstanding(store: &Storage) -> Result<String, String> {
+    Ok(describe(&read_state(store).await?))
+}
+
+fn describe(state: &State) -> String {
+    let mut parts = Vec::new();
+    if state.pending.is_some() {
+        parts.push("a swap in flight".to_string());
+    }
+    if state.creating.is_some() {
+        parts.push("a copy being made".to_string());
+    }
+    match state.retiring.len() {
+        0 => {}
+        1 => parts.push("1 token draining".to_string()),
+        n => parts.push(format!("{n} tokens draining")),
+    }
+    if parts.is_empty() {
+        "nothing".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,5 +1507,64 @@ mod tests {
         };
         assert!(!handed_over(&old_record, at(verified_at)));
         assert!(handed_over(&old_record, at(old_record.at + MARGIN + 1)));
+    }
+
+    /// Deleting the Durable Object's namespace — to change its backend — takes
+    /// the record with it, and a record lost mid-swap leaves two tokens under
+    /// the prefix and a rotator that won't guess between them. The only thing
+    /// that says when it is safe is this, so what it says has to be right: a
+    /// turn that has just swapped finishes with the swap outstanding, and the
+    /// turn finishing says nothing on its own.
+    #[test]
+    fn says_what_the_record_still_has_in_flight() {
+        let swap = Pending {
+            new_token_id: "copy".into(),
+            old_token_id: "replaced".into(),
+            at: 1_800_000_000,
+            baseline: None,
+            verified_at: Some(1_800_000_002),
+            attempt: Attempt::Taken,
+        };
+
+        assert_eq!(describe(&State::default()), "nothing");
+        assert_eq!(
+            describe(&State {
+                current: Some("bound".into()),
+                ..State::default()
+            }),
+            "nothing",
+            "knowing which token is the broker's is not work in flight"
+        );
+
+        // What a turn that swapped leaves behind: the write was taken and the
+        // handover is still to come.
+        assert_eq!(
+            describe(&State {
+                current: Some("replaced".into()),
+                pending: Some(swap.clone()),
+                ..State::default()
+            }),
+            "a swap in flight"
+        );
+
+        assert_eq!(
+            describe(&State {
+                retiring: vec![entry("old", None)],
+                ..State::default()
+            }),
+            "1 token draining"
+        );
+        assert_eq!(
+            describe(&State {
+                pending: Some(swap),
+                creating: Some(Creating {
+                    name: "copy".into(),
+                    at: 1_800_000_000
+                }),
+                retiring: vec![entry("old", None), entry("older", None)],
+                ..State::default()
+            }),
+            "a swap in flight, a copy being made, 2 tokens draining"
+        );
     }
 }

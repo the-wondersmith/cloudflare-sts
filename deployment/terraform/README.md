@@ -465,11 +465,32 @@ API, which both backends serve, and never reaches for `storage.sql`.
 > rotator's record of what it is in the middle of — and re-provisioning. If you
 > have no reason to pick, leave it alone.
 
-If you do have to cross over, do it when nothing is in flight: check Workers
-Logs for a turn that logged `rotation.done` with no `rotation.waiting` or
-`rotation.unsettled` before it, so the state being lost is a state with nothing
-outstanding. A rotator that loses its record mid-swap falls back to the names,
-and refuses to act while more than one token matches.
+If you do have to cross over, do it when the rotator has nothing in flight.
+Every `rotation.done` line in Workers Logs carries an `outstanding` field
+saying what the record still holds; the moment to act is when it reads
+`nothing`.
+
+```
+{"event":"rotation.done","outstanding":"nothing"}                      ← safe
+{"event":"rotation.done","outstanding":"a swap in flight"}             ← not
+{"event":"rotation.done","outstanding":"a swap in flight, 1 token draining"}
+```
+
+`rotation.done` on its own does not say this, and neither does the absence of
+`rotation.waiting`: a turn that has just swapped finishes with the swap
+outstanding, because the handover is still to come, and `rotation.waiting`
+doesn't appear until a handover is two hours overdue.
+
+The cron can fire while you work, so take the rotator down first rather than
+racing it — `token_rotation = null` and an apply removes the Worker and its
+cron, and nothing can start a swap after that.
+
+If the record is lost mid-swap anyway, nothing breaks and the broker keeps
+serving on whichever token the secret holds — but rotation stops. The rotator
+falls back to the names, finds the copy and the token it was replacing both
+under the prefix, and refuses to guess, logging `rotation.unidentified` every
+turn. Leave exactly one: see which one the secret holds, delete the other once
+whatever R2 credentials it fathered have expired, and the next turn adopts it.
 
 ### Upgrading an existing deployment
 
