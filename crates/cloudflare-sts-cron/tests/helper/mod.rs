@@ -156,6 +156,9 @@ pub struct World {
     /// Answer the patch `200 {"success": false}`: a refusal Cloudflare said
     /// out loud, which is the only thing that proves the secret is unchanged.
     pub patch_refuses: bool,
+    /// Apply the patch and then answer `500`: a write that landed whose answer
+    /// was lost, which the rotator cannot tell from one that never happened.
+    pub patch_unanswered: bool,
     /// Refuse every token delete with a `500`, to leave discards failing.
     pub delete_fails: bool,
     /// Refuse token creation.
@@ -550,6 +553,12 @@ async fn cloudflare(
                 );
             }
             let id = secret.id.clone();
+            if world.patch_unanswered {
+                // Applied, and the caller never finds out. The rotator can't
+                // tell this from a write that never happened, and can't ask
+                // the secret what it holds.
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "the store said nothing");
+            }
             return ok(json!({ "id": id }));
         }
     }

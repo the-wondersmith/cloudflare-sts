@@ -242,6 +242,35 @@ Every line is JSON, with `event` naming what happened.
   only "Last time the token was used." Everything here is measured in hours, so
   lag of minutes doesn't matter, but nothing should be built on it being
   prompt.
+
+  The bound that matters: a replaced token is deleted once its reported
+  `last_used_on` is more than `overlap` behind, and `overlap` is at least
+  24h5m. So a deletion is only premature if the reported value lags the real
+  last use by more than about a day — and the R2 credentials that token is the
+  parent of die with it. A lag of hours costs nothing; a lag of days would cost
+  that.
+
+  The other direction is free: a value that lags only delays the handover and
+  the retirement, which is a turn or two of waiting and nothing else.
+
+- **A write whose answer is lost stops rotation until someone looks.** If
+  Secrets Store neither applies the write nor refuses it out loud — a timeout,
+  a dropped connection — the rotator cannot tell which happened, and the two
+  readings call for opposite actions: delete the copy, or leave it because it
+  is what the broker is about to read.
+
+  It can't settle this by trying again. `tokens.create` is the only call that
+  ever returns a token's value, and the rotator doesn't keep it: a live
+  credential in Durable Object storage is exactly what this Worker exists to
+  avoid. `tokens.get` won't give it back, so the write can't be repeated.
+
+  So it stops, and `rotation.unsettled` says which two tokens are involved and
+  what to check. One case does clear itself: if the write *did* apply, the
+  broker picks the copy up, `last_used_on` moves, and the next turn reads a
+  handover like any other. It is the write that didn't apply that waits — the
+  copy is never used, so nothing ever moves. Either way both tokens stay live
+  and the broker keeps serving.
+
 - **Nothing rotates the rotator's own token.** It is the credential with no
   end, now with fewer things able to reach it.
 

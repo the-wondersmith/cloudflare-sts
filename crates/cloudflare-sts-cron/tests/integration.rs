@@ -242,6 +242,61 @@ async fn keeps_both_tokens_when_the_write_cant_be_told() {
     );
 }
 
+/// The write that landed and didn't answer is the half of "can't be told" that
+/// comes right on its own. The rotator can't repeat the write — `tokens.create`
+/// is the only call that ever returns a token's value and it doesn't keep it —
+/// so it waits, and the broker reading the copy is what settles it. That is the
+/// same handover signal as any other turn's.
+#[tokio::test]
+async fn settles_a_lost_write_once_the_broker_reads_the_copy() {
+    start().await;
+    let old_id = world().ready(now() - 40 * DAY);
+    world().patch_unanswered = true;
+
+    turn().await;
+
+    let copy_id = {
+        let world = world();
+        let copy = world
+            .tokens
+            .values()
+            .find(|token| token.id != old_id)
+            .expect("the copy")
+            .clone();
+        assert_eq!(
+            world.secrets.values().next().expect("the secret").value,
+            copy.value,
+            "the write did land, whatever the rotator was told"
+        );
+        copy.id
+    };
+
+    // The broker reads what the secret holds, which is the copy. Nothing else
+    // has ever held it, so this can only be the handover.
+    {
+        let mut world = world();
+        world.patch_unanswered = false;
+        world.broker_uses_the_secret(now());
+    }
+
+    turn().await;
+
+    let world = world();
+    assert!(
+        !world.tokens.contains_key(&old_id),
+        "the replaced token went quiet 40 days ago, so the handover retires it at once"
+    );
+    assert!(
+        world.tokens.contains_key(&copy_id),
+        "and the copy the broker is on is never touched"
+    );
+    assert_eq!(
+        world.bound().expect("the secret's token").id,
+        copy_id,
+        "the secret holds the copy"
+    );
+}
+
 /// A token's name is the weakest claim on it, and the only one anything
 /// outside the rotator can change: renaming one, or moving the broker to
 /// another hostname and so changing the prefix the name is derived from, takes
