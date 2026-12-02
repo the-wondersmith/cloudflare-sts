@@ -71,21 +71,23 @@ Then set `token_rotation` in the Terraform module; see
 The tests here run against a stand-in for Cloudflare's API, written to the
 behaviour documented and observed. They establish that the rotator does the
 right thing given an API that behaves that way; they can't establish that your
-account's does. Two things are worth confirming before the first rotation
-comes round, because both are load-bearing and neither is contractual.
+account's does. Three things are worth confirming before the first rotation
+comes round, because all are load-bearing and none are contractual.
 
 **That `last_used_on` moves for your traffic.** The handover rests entirely on
 it: the rotator decides the broker has picked a copy up when the copy's
-`last_used_on` passes its own check of it, and decides a replaced token has
-gone quiet the same way. Note the broker token's last-used time in the
-dashboard, send a request through the broker, and look again. If it doesn't
-move, nothing is damaged — the rotator will log `rotation.waiting` and delete
-nothing — but rotation never completes, and you will be looking at a swap that
-sits in flight for ever.
+`last_used_on` passes its own check of it. Note the broker token's last-used
+time in the dashboard, send a request through the broker, and look again. If
+it doesn't move, nothing is damaged — the rotator will log `rotation.waiting`
+and delete nothing — but rotation never completes, and you will be looking at
+a swap that sits in flight for ever.
 
 Cloudflare's schema says only "Last time the token was used", with nothing
 about how promptly. Everything here is measured in hours, so lag of minutes
-doesn't matter; lag of days would.
+doesn't matter; lag of days would. Note that a retirement no longer depends on
+it in the dangerous direction — the window's floor comes from the handover, on
+the rotator's own clock — so a lagging value delays a delete rather than
+causing one.
 
 **That the rotator's token can grant what the broker's holds.** A token can't
 create one with permissions it lacks. The rotator only finds this out at the
@@ -94,6 +96,21 @@ that is too narrow shows up as `rotation.failed` on the first turn a rotation
 is due, which may be a month after you switched it on. Nothing is broken when
 it does: the copy is never made, the broker's token is untouched, and the turn
 is retried hourly. It is still better found on purpose.
+
+**That a Secrets Store write reaches the broker.** The two Workers meet at the
+secret and nowhere else: the rotator writes it over the API, and the broker
+reads it through a binding, in another Worker, with its own isolates and its
+own idea of when to re-read. How long that takes is not documented, and it is
+the one step of a rotation neither Worker can observe — which is exactly why
+the rotator waits for `last_used_on` to move rather than assuming the write
+was enough.
+
+Nothing has to be done about a slow one; the swap simply sits in flight until
+it lands, and `rotation.waiting` says so after two hours. What that warning
+usually means in practice is not slowness but a mismatch — `rotation.target`
+naming a secret that isn't the one the broker's binding reads. Confirming the
+two name the same store and secret costs nothing and is worth doing before the
+first rotation rather than after it.
 
 The first turn after switching on tells you the rest. Watch for:
 
