@@ -130,7 +130,10 @@ async fn rolls_a_due_token_and_retires_the_one_it_replaced() {
         "nothing should be deleted before the handover is seen"
     );
 
-    // The broker picks the copy up, and the token it replaced goes quiet.
+    // The broker picks the copy up. Cloudflare says the replaced token hasn't
+    // been touched in 30 hours — longer than the overlap — which is the stale
+    // reading the floor exists to override: the broker was demonstrably on it
+    // until this handover.
     {
         let mut world = world();
         world.broker_uses_the_secret(now());
@@ -141,17 +144,42 @@ async fn rolls_a_due_token_and_retires_the_one_it_replaced() {
             .last_used_on = Some(now() - 30 * HOUR);
     }
 
-    // Turn three: the handover is seen, and the token it replaced has been
-    // quiet for longer than the overlap already — so it goes on this turn.
-    // Waiting for a fourth would mean the turn was still calling the replaced
-    // token the bound one after promoting the copy.
+    // Turn three: the handover is read, and the replaced token starts draining
+    // from here rather than from what Cloudflare said about it.
+    turn().await;
+
+    let record = record().await;
+    assert_eq!(
+        record["current"], new_id,
+        "the copy is the broker's token now"
+    );
+    assert!(
+        record["pending"].is_null(),
+        "and the swap is settled, not still in flight: {record}"
+    );
+    let draining = record["retiring"].as_array().expect("retiring");
+    assert_eq!(
+        draining.len(),
+        1,
+        "the replaced token is draining: {record}"
+    );
+    assert_eq!(draining[0]["token_id"], old_id);
+    assert!(
+        draining[0]["delete_after"].as_i64().expect("a floor") > now(),
+        "its window runs from the handover, not from a `last_used_on` that \
+         would have it deleted at once: {record}"
+    );
+
+    // Which is the point: a token the broker was reading moments ago is not
+    // deleted on the strength of a timestamp claiming otherwise, however many
+    // turns go by.
     turn().await;
 
     let world = world();
     assert!(
-        !world.tokens.contains_key(&old_id),
-        "the replaced token should be deleted on the turn its handover is seen, \
-         having gone quiet long before"
+        world.tokens.contains_key(&old_id),
+        "the replaced token outlives a stale `last_used_on`, so the R2 \
+         credentials it is the parent of are not taken with it"
     );
     assert!(
         world.tokens.contains_key(&new_id),
@@ -281,14 +309,25 @@ async fn settles_a_lost_write_once_the_broker_reads_the_copy() {
 
     turn().await;
 
-    let world = world();
-    assert!(
-        !world.tokens.contains_key(&old_id),
-        "the replaced token went quiet 40 days ago, so the handover retires it at once"
+    let record = record().await;
+    assert_eq!(
+        record["current"], copy_id,
+        "the handover settles the lost write: the copy is the broker's token now"
     );
     assert!(
+        record["pending"].is_null(),
+        "and nothing is left in flight: {record}"
+    );
+    assert_eq!(
+        record["retiring"].as_array().expect("retiring")[0]["token_id"],
+        old_id,
+        "with the token it replaced draining: {record}"
+    );
+
+    let world = world();
+    assert!(
         world.tokens.contains_key(&copy_id),
-        "and the copy the broker is on is never touched"
+        "the copy the broker is on is never touched"
     );
     assert_eq!(
         world.bound().expect("the secret's token").id,

@@ -322,6 +322,26 @@ pub async fn reset_state() {
     );
 }
 
+/// What the rotator believes, over the same `stand-ins` `fetch` handler.
+///
+/// Most of a turn's correctness is in the record rather than in the account:
+/// which token it thinks is the broker's, whether a swap is still in flight,
+/// what it is draining. Reading it back beats inferring it from token
+/// listings, which is how a test ends up passing for the wrong reason.
+pub async fn record() -> Value {
+    let response = reqwest::Client::new()
+        .get(format!("{ROTATOR}/state"))
+        .send()
+        .await
+        .expect("the rotator answers");
+    assert!(
+        response.status().is_success(),
+        "the rotator's state should be readable"
+    );
+    let body = response.text().await.expect("a body");
+    serde_json::from_str(&body).unwrap_or_else(|why| panic!("state isn't JSON: {why}: {body}"))
+}
+
 /// One turn of the cron.
 ///
 /// Asserts the rotator actually reached the stand-in. Without that, a stand-in

@@ -391,7 +391,7 @@ nothing changes.
 ```hcl
 token_rotation = {
   every   = "30d" # how old the broker's token may get
-  overlap = "25h" # how long the one it replaces stays alive after it goes quiet
+  overlap = "25h" # how long the one it replaces stays alive after the handover
 
   # The rotator's own token. NOT the broker's.
   rotator_token_secret = {

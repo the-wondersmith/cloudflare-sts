@@ -217,13 +217,21 @@ enum Attempt {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Retiring {
     token_id: String,
-    /// Seconds since the epoch, set once the broker has been seen to hand over
-    /// something else and pushed back for as long as this token goes on being
-    /// used.
+    /// The earliest this may be deleted, in seconds since the epoch.
     ///
-    /// `None` until the handover. The window has to drain the credentials the
-    /// token fathered, and it goes on fathering them until the broker stops
-    /// reading it — which is what `last_used_on` says and the write does not.
+    /// Set the moment the token stops being the broker's — the handover, or
+    /// the sweep adopting a stray — to a full overlap from then, and pushed
+    /// back from there for as long as the token goes on being used.
+    ///
+    /// It is the floor that doesn't come from Cloudflare. The broker was
+    /// reading this token right up to the handover, so the newest credential
+    /// it can be the parent of was issued then, and an overlap from that
+    /// moment covers it whatever `last_used_on` says — which matters because
+    /// how promptly that field moves is undocumented, and a value stale by
+    /// more than a day would otherwise retire a token whose credentials are
+    /// still live.
+    ///
+    /// `None` only in a record written before this was set at the handover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete_after: Option<i64>,
 }
@@ -387,7 +395,11 @@ pub async fn rotate(store: &Storage, api: &Api, rotation: &Rotation) -> Result<(
                 current_id = pending.new_token_id.clone();
                 state.retiring.push(Retiring {
                     token_id: pending.old_token_id.clone(),
-                    delete_after: None,
+                    // The broker was reading this one until a moment ago, so
+                    // the newest credential it can be the parent of was issued
+                    // then. An overlap from here covers it without having to
+                    // trust how promptly `last_used_on` moves.
+                    delete_after: Some(now + overlap + MARGIN),
                 });
                 write_state(store, &state).await?;
             }
@@ -788,24 +800,27 @@ fn retirement(
     }
     // What has to drain is the credentials the token is still fathering, and
     // it fathers them for exactly as long as something is still using it. So
-    // `last_used_on` governs whenever Cloudflare will say it: quiet for an
-    // overlap means they have all expired, however long ago the handover was.
+    // `last_used_on` pushes the window back whenever Cloudflare will say it:
+    // used again means more credentials, and another overlap before they have
+    // all expired.
     //
-    // `last_used_on` could in principle lag — Cloudflare documents the field
-    // but not how often it moves — so this is never the only thing standing
-    // between a live token and a delete. The entry only exists at all because
-    // a handover was seen on an earlier turn, and `overlap` is at least 24h5m;
-    // a token being used now would have to be more than a day stale here to be
-    // deleted wrongly.
+    // What it cannot do is bring the window forward. `delete_after` was set to
+    // a full overlap from the moment this stopped being the broker's token,
+    // off the rotator's own clock, and the broker was reading it right up to
+    // then — so the newest credential it can be the parent of was issued then.
+    // Taking the later of the two means a `last_used_on` that lags, which
+    // Cloudflare documents the existence of but not the promptness of, can
+    // only ever delay a delete and never bring one about.
     //
-    // A token Cloudflare won't say the last use of falls back to a full
-    // overlap from the handover, which is this entry's first turn as something
-    // other than the current token.
+    // A token Cloudflare won't say the last use of rests on the floor alone,
+    // and one with no floor — a record written before it was kept — falls back
+    // to a full overlap from now.
     let quiet_until = seen
         .and_then(|token| token.last_used_on)
         .map(|at| at.timestamp() + overlap + MARGIN);
     let until = match (quiet_until, entry.delete_after) {
-        (Some(quiet), _) => quiet,
+        (Some(quiet), Some(floor)) => quiet.max(floor),
+        (Some(quiet), None) => quiet,
         (None, Some(at)) => at,
         (None, None) => now + overlap + MARGIN,
     };
@@ -871,7 +886,10 @@ async fn sweep(
             );
             state.retiring.push(Retiring {
                 token_id: token.id.clone(),
-                delete_after: None,
+                // Its age says when it was made, not when it stopped being
+                // used, and nothing here knows the latter. A full overlap from
+                // now is the only honest floor.
+                delete_after: Some(now + overlap + MARGIN),
             });
             continue;
         }
@@ -1241,6 +1259,23 @@ pub async fn outstanding(store: &Storage) -> Result<String, String> {
     Ok(describe(&read_state(store).await?))
 }
 
+/// The record as it stands, as JSON, for the integration tests to assert
+/// against: what the rotator believes is most of what a turn's correctness
+/// consists of, and inferring it from token listings alone makes for tests
+/// that pass for the wrong reasons.
+///
+/// Only in a `stand-ins` build. A release exports no `fetch` handler at all,
+/// so nothing can ask.
+#[cfg(feature = "stand-ins")]
+pub async fn record(store: &Storage) -> String {
+    store
+        .get::<serde_json::Value>(STATE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| "{}".to_string(), |value| value.to_string())
+}
+
 fn describe(state: &State) -> String {
     let mut parts = Vec::new();
     if state.pending.is_some() {
@@ -1435,7 +1470,9 @@ mod tests {
 
         // A token already quiet for longer than an overlap when its window is
         // first set doesn't wait out another one: what the window is for has
-        // already happened.
+        // already happened. Only reachable for a record written before the
+        // floor was kept — a window is set the moment a token stops being the
+        // broker's now.
         let long_quiet = token("old", "whatever", Some(now - overlap - MARGIN - 1));
         assert_eq!(
             retirement(&entry("old", None), Some(&long_quiet), "new", now, overlap),
@@ -1454,6 +1491,74 @@ mod tests {
                 overlap
             ),
             Retirement::Delete
+        );
+    }
+
+    /// `last_used_on` can push the window back and must never pull it forward.
+    /// How promptly Cloudflare moves it is undocumented, and a value stale by
+    /// more than a day would otherwise delete a token the broker had been
+    /// reading minutes ago — taking the R2 credentials it is the parent of,
+    /// which can have a whole `max_ttl` left to run, with it.
+    #[test]
+    fn a_stale_last_used_on_cannot_bring_a_delete_forward() {
+        let now = 1_800_000_000;
+        let overlap = 25 * 60 * 60;
+
+        // The handover was a moment ago, so the floor is nearly a full overlap
+        // away. Cloudflare says the token hasn't been touched in a week.
+        let floor = now + overlap + MARGIN;
+        let stale = token("old", "whatever", Some(now - 7 * 24 * 60 * 60));
+        assert_eq!(
+            retirement(
+                &entry("old", Some(floor)),
+                Some(&stale),
+                "new",
+                now,
+                overlap
+            ),
+            Retirement::Draining(floor),
+            "the floor holds: the broker was reading this token until the handover, \
+             whatever Cloudflare has got round to saying"
+        );
+
+        // Same again with no `last_used_on` at all, which is the other way the
+        // field can tell you nothing.
+        assert_eq!(
+            retirement(
+                &entry("old", Some(floor)),
+                Some(&token("old", "whatever", None)),
+                "new",
+                now,
+                overlap
+            ),
+            Retirement::Draining(floor)
+        );
+
+        // Once the floor has passed, a stale value no longer keeps it alive:
+        // an overlap has gone by since the broker demonstrably stopped.
+        assert_eq!(
+            retirement(
+                &entry("old", Some(now - 1)),
+                Some(&stale),
+                "new",
+                now,
+                overlap
+            ),
+            Retirement::Delete
+        );
+
+        // And use after the handover still pushes the window out past the
+        // floor, which is the direction the field is trusted in.
+        let used_since = token("old", "whatever", Some(now));
+        assert_eq!(
+            retirement(
+                &entry("old", Some(floor)),
+                Some(&used_since),
+                "new",
+                now,
+                overlap
+            ),
+            Retirement::Draining(now + overlap + MARGIN)
         );
     }
 

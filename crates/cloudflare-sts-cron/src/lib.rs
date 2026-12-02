@@ -96,12 +96,18 @@ async fn poke(env: &Env, url: &str) -> std::result::Result<String, String> {
 /// without `stand-ins` and exports no `fetch` handler at all, so the rotator
 /// has no public surface whatever its routes would be.
 ///
-/// It clears the Durable Object, which is how a test starts a scenario from
-/// nothing. The tests drive everything else through the cron.
+/// `/state` reads the record back and anything else clears it, which is how a
+/// test starts a scenario from nothing and then checks what the turn believes.
+/// The tests drive everything else through the cron.
 #[cfg(feature = "stand-ins")]
 #[event(fetch)]
-async fn fetch(_req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    match poke(&env, "https://rotation/reset").await {
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let url = if req.path().ends_with("/state") {
+        "https://rotation/state"
+    } else {
+        "https://rotation/reset"
+    };
+    match poke(&env, url).await {
         Ok(said) => Response::ok(said),
         Err(why) => Response::error(why, 500),
     }

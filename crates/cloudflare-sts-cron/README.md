@@ -148,10 +148,18 @@ volume.
 
 ### How long the replaced token lives
 
-`overlap` after it goes quiet, not after the write. The R2 credentials the
-broker hands out name the token as their `parent_access_key_id`, so deleting it
-takes them with it, and it goes on fathering them for as long as anything is
-still reading it. `last_used_on` is what says it has stopped.
+`overlap` from the handover, and longer if it goes on being used. The R2
+credentials the broker hands out name the token as their
+`parent_access_key_id`, so deleting it takes them with it, and it goes on
+fathering them for as long as anything is still reading it.
+
+The handover is the floor because it is the one timestamp the rotator takes
+from its own clock: the broker was reading that token right up to the moment
+it picked up the copy, so the newest credential it can be the parent of was
+issued then. `last_used_on` pushes the window out from there whenever it shows
+a later use, and can never bring it in — which is what keeps a field whose
+refresh rate Cloudflare doesn't document from deleting a token whose
+credentials are still live.
 
 `overlap` must be at least **24h5m**: 24h is the broker's own cap on a
 profile's `max_ttl`, so that is the longest-lived credential the replaced token
@@ -241,17 +249,15 @@ Every line is JSON, with `event` naming what happened.
 - **`last_used_on`'s refresh rate is undocumented.** Cloudflare's schema says
   only "Last time the token was used." Everything here is measured in hours, so
   lag of minutes doesn't matter, but nothing should be built on it being
-  prompt.
+  prompt — and nothing is. It can push a retirement back and cannot pull one
+  forward: the window a replaced token drains for starts at the handover, off
+  the rotator's own clock, because the broker was demonstrably reading that
+  token right up to then. A `last_used_on` that lags, by a day or by a week,
+  only ever delays a delete.
 
-  The bound that matters: a replaced token is deleted once its reported
-  `last_used_on` is more than `overlap` behind, and `overlap` is at least
-  24h5m. So a deletion is only premature if the reported value lags the real
-  last use by more than about a day — and the R2 credentials that token is the
-  parent of die with it. A lag of hours costs nothing; a lag of days would cost
-  that.
-
-  The other direction is free: a value that lags only delays the handover and
-  the retirement, which is a turn or two of waiting and nothing else.
+  What it still governs is the other direction. A token that goes on being
+  read after the handover has its window pushed out again, and that is the
+  part Cloudflare has to report for the rotator to see it.
 
 - **A write whose answer is lost stops rotation until someone looks.** If
   Secrets Store neither applies the write nor refuses it out loud — a timeout,

@@ -83,12 +83,18 @@ impl DurableObject for Rotator {
     /// retry it, and the failure is already in the logs.
     async fn fetch(&self, _req: Request) -> Result<Response> {
         // The integration tests reach states a swap only arrives at turns
-        // later, so they need to start each one from nothing. Only ever in a
-        // `stand-ins` build: a release has no way in here at all.
+        // later, so they need to start each one from nothing — and to read
+        // back what the turn believes, which is most of what its correctness
+        // consists of. Only ever in a `stand-ins` build: a release has no way
+        // in here at all.
         #[cfg(feature = "stand-ins")]
         if _req.path().ends_with("/reset") {
             self.state.storage().delete_all().await?;
             return Response::ok("reset");
+        }
+        #[cfg(feature = "stand-ins")]
+        if _req.path().ends_with("/state") {
+            return Response::ok(crate::rotate::record(&self.state.storage()).await);
         }
 
         // One turn at a time. The one already running will do everything this
