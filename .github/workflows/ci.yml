@@ -45,10 +45,16 @@ jobs:
       - name: Build Rust Worker
         working-directory: crates/cloudflare-sts-api
         run: nix develop --command worker-build --release
+      - name: Build Rust Rotator
+        working-directory: crates/cloudflare-sts-cron
+        run: nix develop --command worker-build --release
       # The Worker's flows end to end, under wrangler dev, against the tests'
       # stand-ins for the OIDC issuers and Cloudflare.
       - name: Integration Test Rust Worker
         run: nix develop --command crates/cloudflare-sts-api/tests/run.sh
+      # The rotator's, the same way: its own wrangler dev, its own stand-in.
+      - name: Integration Test Rust Rotator
+        run: nix develop --command crates/cloudflare-sts-cron/tests/run.sh
       - name: Validate Terraform Module
         working-directory: deployment/terraform
         run: |
@@ -154,16 +160,20 @@ jobs:
           ref: ${{ needs.release.outputs.tag_name }}
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v23
-      # The Worker as deployment/terraform uploads it: worker-build's index.js, and
-      # the wasm as base64 text, so Terraform can check its checksum.
+      # The Workers as deployment/terraform uploads them: worker-build's
+      # index.js, and the wasm as base64 text, so Terraform can check its
+      # checksum. The rotator ships beside the broker, under names of its own,
+      # in the one SHA256SUMS so one pin covers both.
       - name: Build
-        working-directory: crates/cloudflare-sts-api
         run: |
-          nix develop --command worker-build --release
           mkdir -p "$RUNNER_TEMP/release"
-          cp build/index.js "$RUNNER_TEMP/release/"
-          base64 -w0 build/index_bg.wasm > "$RUNNER_TEMP/release/index_bg.wasm.base64"
-          cd "$RUNNER_TEMP/release" && sha256sum index.js index_bg.wasm.base64 > SHA256SUMS
+          (cd crates/cloudflare-sts-api && nix develop --command worker-build --release)
+          cp crates/cloudflare-sts-api/build/index.js "$RUNNER_TEMP/release/"
+          base64 -w0 crates/cloudflare-sts-api/build/index_bg.wasm > "$RUNNER_TEMP/release/index_bg.wasm.base64"
+          (cd crates/cloudflare-sts-cron && nix develop --command worker-build --release)
+          cp crates/cloudflare-sts-cron/build/index.js "$RUNNER_TEMP/release/cron-index.js"
+          base64 -w0 crates/cloudflare-sts-cron/build/index_bg.wasm > "$RUNNER_TEMP/release/cron-index_bg.wasm.base64"
+          cd "$RUNNER_TEMP/release" && sha256sum index.js index_bg.wasm.base64 cron-index.js cron-index_bg.wasm.base64 > SHA256SUMS
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v3
         with:
@@ -171,4 +181,6 @@ jobs:
           files: |
             ${{ runner.temp }}/release/index.js
             ${{ runner.temp }}/release/index_bg.wasm.base64
+            ${{ runner.temp }}/release/cron-index.js
+            ${{ runner.temp }}/release/cron-index_bg.wasm.base64
             ${{ runner.temp }}/release/SHA256SUMS
