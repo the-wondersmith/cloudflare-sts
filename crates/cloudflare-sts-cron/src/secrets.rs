@@ -5,12 +5,43 @@
 //! is twelve operations for the two used here. A Secrets Store binding can
 //! only be read, so a new value goes in over the API, which needs the secret's
 //! ID, and the settings only name its store and its name.
+//!
+//! # The comment is the record
+//!
+//! The rotator writes the active slot's ID into the secret's comment, in the
+//! same `PATCH` as the value. That one field is what replaces a Durable
+//! Object full of state.
+//!
+//! The question a turn has to answer before it touches anything is which
+//! slot's value the secret currently holds, and it can't read the value to
+//! find out — Secrets Store doesn't hand values back, which is the point of
+//! it. Everything else that could stand in is ambiguous in exactly the window
+//! that matters. The ledger only moves when the broker mints, so after a flip
+//! with no mint since it still names the old slot. `modified_on` on the tokens
+//! says which slot was prepared last, which is the *new* slot from the moment
+//! it is rolled — before the secret has been written. Either one, trusted
+//! alone, rolls the live credential.
+//!
+//! A comment written in the same call as the value is not ambiguous. Secrets
+//! Store applies the two together or neither: a `PATCH` it refuses moves
+//! nothing, comment included. So a turn that dies anywhere leaves a secret
+//! whose comment names whichever value is actually in it, and the next turn
+//! reads it and carries on with no memory of its own.
+//!
+//! What this does not survive is someone writing the secret by hand. A
+//! `PATCH` carrying only a value keeps the comment it finds, so a value put
+//! there by an operator leaves the marker pointing at the wrong slot. The
+//! ledger is the cross-check for that — see [`rotate`](crate::rotate) — and
+//! the marker text says it shouldn't be edited.
 
 use serde::Deserialize;
 use serde_json::json;
 use worker::Method;
 
-use crate::cloudflare::{Api, Failure, failure};
+use crate::{
+    cloudflare::{Api, Failure, failure},
+    config::is_id,
+};
 
 /// Secrets listed per page while the rotator looks for the broker's by name.
 const PAGE_SIZE: usize = 50;
@@ -19,9 +50,30 @@ const PAGE_SIZE: usize = 50;
 /// to the name, so the secret is on the first page of any sane store.
 const MAX_PAGES: usize = 10;
 
+/// What the marker starts with, before the slot's token ID.
+const MARKER: &str = "active slot ";
+
+/// The comment the rotator writes beside a value, recording the slot that
+/// value came from.
+pub fn marker(slot: &str) -> String {
+    format!("{MARKER}{slot} — written with the value by cloudflare-sts-cron, do not edit")
+}
+
+/// The slot ID a comment records, or `None` if it doesn't record one.
+///
+/// Anything that isn't a marker reads as `None` rather than as an error: a
+/// comment an operator wrote by hand is a secret this rotator has never
+/// written, which is a thing a turn has to recognise and refuse, not a
+/// malformed answer.
+pub fn active_slot(comment: Option<&str>) -> Option<&str> {
+    let rest = comment?.strip_prefix(MARKER)?;
+    let id = rest.get(..32)?;
+    is_id(id).then_some(id)
+}
+
 /// A secret as it's listed. Never its value: Secrets Store doesn't hand that
 /// back, which is the point of it — and the reason the rotator can't read the
-/// broker's token to see which one it is.
+/// broker's token to see which slot it is.
 #[derive(Debug, Deserialize)]
 pub struct Stored {
     pub id: String,
@@ -35,8 +87,16 @@ pub struct Stored {
     /// secret the broker reads.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// Which slot's value this holds, as the last write recorded it.
     #[serde(default)]
     pub comment: Option<String>,
+}
+
+impl Stored {
+    /// The slot this secret's value came from, if the rotator wrote it.
+    pub fn active_slot(&self) -> Option<&str> {
+        active_slot(self.comment.as_deref())
+    }
 }
 
 /// Why a write didn't go through, and whether Cloudflare said so for certain.
@@ -119,29 +179,41 @@ impl Api {
         ))
     }
 
-    /// Writes `value` to `secret`, naming back the scopes and comment it
-    /// already has so a patch that replaces what it names can't drop them. A
-    /// secret that lost `workers` would stop reaching the broker that reads
-    /// it; one whose scopes this didn't come back with is left unnamed, which
-    /// is the only thing that can't make them worse.
+    /// Writes `value` to `secret` and records `slot` as where it came from,
+    /// in one call.
+    ///
+    /// One call is the whole point. Secrets Store applies a `PATCH` or
+    /// refuses it whole — a rejected one was measured to move neither the
+    /// comment nor `modified` — so the value and the record of which slot it
+    /// is can't come apart. Two calls could, and the window between them is
+    /// exactly where a turn that died would leave the next one unable to tell
+    /// a flip that landed from one that didn't.
+    ///
+    /// The comment is overwritten rather than carried over. It belongs to the
+    /// rotator; anything else found there was not written by a turn.
+    ///
+    /// The scopes it already has are named back, so a patch that replaces
+    /// what it names can't drop them. A secret that lost `workers` would stop
+    /// reaching the broker that reads it; one whose scopes this didn't come
+    /// back with is left unnamed, which is the only thing that can't make
+    /// them worse.
     ///
     /// # Errors
     ///
     /// [`NotWritten`], which says whether Cloudflare refused the write or
     /// whether that can't be told. Only a refusal means the secret is
-    /// unchanged.
+    /// unchanged — and under this design neither needs undoing, because the
+    /// next turn reads the comment and re-derives everything.
     pub async fn put_secret_value(
         &self,
         store_id: &str,
         secret: &Stored,
         value: &str,
+        slot: &str,
     ) -> Result<(), NotWritten> {
-        let mut body = json!({ "value": value });
+        let mut body = json!({ "value": value, "comment": marker(slot) });
         if let Some(scopes) = &secret.scopes {
             body["scopes"] = scopes.as_slice().into();
-        }
-        if let Some(comment) = &secret.comment {
-            body["comment"] = comment.as_str().into();
         }
         let path = format!("{}/{}", self.secrets_path(store_id), secret.id);
         // A request that didn't come back says nothing about whether it

@@ -376,30 +376,52 @@ worker-build --release
 | `checksums_sha256` | no | `null` | Expected SHA-256 of the release's `SHA256SUMS`. |
 | `worker_name` | no | `cloudflare-sts-api` | Worker script name. |
 | `worker_compatibility_date` | no | `2026-08-15` | Workers compatibility date. |
-| `token_rotation` | no | `null` | Roll the broker's Cloudflare token on a period, with a second cron-only Worker. `{ every?, overlap?, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
+| `token_rotation` | no | `null` | Roll the broker's Cloudflare token, with a second cron-only Worker. `{ every?, lifetime?, slots, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
 | `rotator_worker_name` | no | `cloudflare-sts-cron` | Worker script name for the rotator. |
 | `rotator_worker_dir` | no | the same build directory under `cloudflare-sts-cron` | A local build of the rotator to deploy instead of a release. |
-| `rotator_state_backend` | no | `sqlite` | Storage backend for the rotator's Durable Object class: `sqlite` or `key_value`. Fixed at the first apply. See [State backend](#state-backend). |
 
 ## Rotating the broker's token
 
 The broker's Cloudflare token is its one credential with no end. Set
 `token_rotation` and the module deploys a second Worker, the **rotator**, which
-replaces that token on a period. Leave it `null` and nothing is deployed and
-nothing changes.
+alternates the broker between two tokens you create. Leave it `null` and
+nothing is deployed and nothing changes.
 
 ```hcl
 token_rotation = {
-  every   = "30d" # how old the broker's token may get
-  overlap = "25h" # how long the one it replaces stays alive after the handover
+  every    = "30m" # how often the active token is replaced; the cron is generated from this
+  lifetime = "7d"  # how long each one is given when it is prepared
 
-  # The rotator's own token. NOT the broker's.
+  # Two tokens you create by hand, once. See below.
+  slots = {
+    a = "<token-id>"
+    b = "<token-id>"
+  }
+
+  # The rotator's own token. NOT the broker's, and neither slot.
   rotator_token_secret = {
     secret_store_id = "<secrets-store-id>"
     secret_name     = "cloudflare-sts-rotator-token"
   }
 }
 ```
+
+### Why two tokens, and why you make them
+
+Only one is in the secret at a time. The rotator rolls the *idle* one, pushes
+its expiry out, writes it into the secret, and they swap. The token the broker
+is holding is never written to.
+
+You create them because nothing else can. A Cloudflare token may not grant
+**Account API Tokens Write** to a token it creates, so a rotator that minted its
+own successors could never give them the permission to go on rotating. Rolling
+in place avoids the problem completely: the policies come along untouched, so
+nothing is ever being granted.
+
+Both must carry exactly the permissions the broker needs, and **both must grant
+the same things as each other**. The rotator refuses to touch either while they
+differ — that's what makes editing them safe — but a pair that never matches
+never rotates.
 
 ### It gets its own token, on purpose
 
@@ -409,123 +431,164 @@ broker reads on every public request. `rotator_token_secret` must therefore be
 a different secret from `cloudflare_token_secret`; the module refuses a plan
 where they're the same.
 
-The rotator's token needs **Account API Tokens Write**, **Secrets Store
-Write**, and whatever the broker's token holds — a token can't grant what its
-creator lacks, and the rotator's job is to make copies of the broker's.
+The rotator's token needs **Account API Tokens Write** and **Secrets Store
+Write**, and nothing else. It does *not* need the broker's own permissions:
+rolling a token in place never restates its policies.
 
 ```sh
 wrangler secrets-store secret create "$STORE_ID" \
   --name cloudflare-sts-rotator-token --scopes workers --remote
 ```
 
-### Rename the broker's token first
+It must also not *be* either slot — rolling the token it is calling with would
+cut it off from Cloudflare with nothing able to put it back. The module can't
+check that, because Secrets Store names the token and its ID is never in
+Terraform's hands, so the rotator asks `tokens/verify` who it is and refuses
+the turn itself.
+
+### Write the secret once, with a comment
 
 This is a one-time step, and rotation won't start without it.
 
-The rotator can't ask Cloudflare "which token is the broker's" — `tokens/verify`
-answers "the token I am", and the rotator is a different token. It settles the
-question by name: the broker's token must be named with the prefix the rotator
-derives from the broker's URL.
+The rotator cannot read a secret's value — Secrets Store doesn't hand values
+back, which is the point of it. So the secret's **comment** is how it knows
+which of the two slots the broker is currently using:
 
-Deploy with `token_rotation` set, let one cron turn run, and read the prefix
-out of the `rotation.unidentified` line in Workers Logs. Rename the token in
-`cloudflare_token_secret` to start with it. Renaming doesn't invalidate a
-token. Until exactly one token matches, the rotator changes nothing and says so
-every hour — it will not guess, because guessing wrong means copying the wrong
-token into the broker's secret.
+```
+active slot <slot id> — written with the value by cloudflare-sts-cron, do not edit
+```
 
-### Changing which secret the broker uses
+Put one slot's value into `cloudflare_token_secret`, and set that comment naming
+the slot you used. For a secret that doesn't exist yet:
 
-The rotator writes down the secret its record is about. Everything else it
-remembers is said in terms of that one — "the token the broker holds" means
-the token *that* secret holds — so moving `cloudflare_token_secret` to a
-different store or name makes the rest of the record meaningless: the token it
-remembers belongs to the old secret, and rolling it would write a copy of that
-token, carrying that token's permissions, over whatever the broker was given
-in the new one.
+```sh
+wrangler secrets-store secret create "$STORE_ID" \
+  --name cloudflare-sts-cloudflare-token --scopes workers --remote \
+  --comment "active slot $SLOT_A_ID — written with the value by cloudflare-sts-cron, do not edit"
+```
 
-It cannot notice by looking. A Secrets Store secret's value is not readable,
-which is the same reason the handover has to be inferred from `last_used_on`.
-So it compares against what it wrote down, and a turn whose secret has changed
-logs `rotation.retargeted` and touches nothing.
+or, for one that does — `secret list` gives you the `--secret-id`:
 
-Changing the secret on purpose therefore takes two steps: apply the change,
-then clear the rotator's state so it identifies from the names which token the
-new secret holds — which means the new token has to carry the prefix too. The
-steps for clearing it are under [State backend](#state-backend); renaming the
-`cloudflare_token_secret` *value*, or changing which token that secret holds,
-is not this — only the store and name the module points at.
+```sh
+wrangler secrets-store secret update "$STORE_ID" --secret-id "$SECRET_ID" --remote \
+  --comment "active slot $SLOT_A_ID — written with the value by cloudflare-sts-cron, do not edit"
+```
+
+Leave `--value` off both and wrangler prompts for it, which keeps the token out
+of your shell history.
+
+Until the comment is there, the rotator changes nothing and says so every turn —
+it will not guess, because guessing wrong is a one-in-two chance of rolling the
+live credential.
+
+From then on the rotator writes that comment itself, in the same `PATCH` as the
+value. Secrets Store applies a patch whole or refuses it whole, so the value
+and the record of which slot it came from can never come apart. That one field
+is why the rotator keeps no state of its own.
+
+> If you later write the secret by hand, set the comment too. A `PATCH`
+> carrying only a value keeps the comment it finds, leaving the marker naming
+> the wrong slot. Nothing detects that directly — but the slot it wrongly calls
+> idle is the one the broker is really minting from, so the drain check refuses
+> it and the rotation stalls rather than killing a live credential.
+
+### The mint ledger
+
+Rolling a token kills every R2 credential it fathered, immediately, and
+Cloudflare offers no way to list or revoke those credentials. So the broker
+records each one before it mints, in the KV namespace it already keeps its
+policy in, and the rotator reads those records to tell when a slot is safe to
+roll.
+
+This is the broker's only part in rotation, and the only change turning it on
+makes to the broker at all.
+
+Two things follow:
+
+- **A failed ledger write fails the request.** A credential the rotator can't
+  see is one it's free to kill at any moment.
+- **On the Workers Free plan this caps the broker at 1,000 R2 credentials a
+  day** — one KV write each, against a 1,000/day limit that resets at 00:00
+  UTC. On a paid plan it's 1M/month included, then $5/million.
 
 ### Bounds
 
-Mirrored from the rotator's own guardrails, so a bad period is a plan error
+Mirrored from the rotator's own guardrails, so a bad setting is a plan error
 rather than a Worker that refuses its settings an hour later:
 
-- `every` between `3d` and `365d`.
-- `overlap` at least `24h5m` and at most half of `every`.
+- `every` at least `1m`.
+- `lifetime` more than `2 × every + 24h + 5m`, and at most `365d`.
+- `slots.a` and `slots.b` are token IDs, and are not the same token.
 
-`overlap` has to outlive the longest-lived R2 credential the replaced token is
-the parent of, because deleting it takes them with it; `24h` is the broker's
-own cap on a profile's `max_ttl`.
+The `lifetime` bound is the one that matters. Each slot is written only at its
+own preparation, and the next one is two periods away; the `24h` is the broker's
+own cap on a profile's `max_ttl`, which bounds how long a slot takes to drain
+before it can be prepared. A slot that runs out in between **expires, and an
+expired token cannot be revived** — `PUT` answers `Token not found` while `GET`
+still describes it — so both would have to be built again by hand.
 
-### State backend
+The error message names a duration that would have worked.
 
-The rotator's state is a Durable Object. `rotator_state_backend` picks which
-backend its class is created with:
+### `every` is the cron
 
-| Value | When |
-|---|---|
-| `sqlite` (default) | Everyone. Available on the Workers Free plan, and the only backend a new namespace can normally be created with. |
-| `key_value` | Only useful on an account that already has a key-value-backed namespace, which is the only kind permitted to create another. |
+The cron trigger is generated from `every`, so there is no second place for the
+period to be written and no way for the two to disagree. `every = "30m"`
+produces `7,37 * * * *`; `"1h"` produces `37 * * * *`; `"6h"` produces
+`37 0,6,12,18 * * *`. The `:37` offset keeps it clear of the broker's hourly
+cleanup at `:17`.
 
-The rotator behaves identically on either. It uses only the key-value storage
-API, which both backends serve, and never reaches for `storage.sql`.
+That constrains what `every` can be: a whole number of minutes dividing an hour
+(`1m`, `2m`, `5m`, `10m`, `15m`, `20m`, `30m`) or of hours dividing a day (`1h`,
+`2h`, `3h`, `4h`, `6h`, `8h`, `12h`, `24h`). Anything else is refused at plan
+time rather than quietly rounded to whatever the trigger happened to say.
 
-> **Chosen once, at the first apply.** Cloudflare's storage type is immutable
-> once the namespace exists: changing this afterwards is refused with
-> `storage_type_mismatch`. Crossing over means deleting the namespace — and the
-> rotator's record of what it is in the middle of — and re-provisioning. If you
-> have no reason to pick, leave it alone.
+It remains a **ceiling, not a promise**. A slot can only be rolled once every
+credential it fathered has expired, which takes up to your longest `max_ttl`
+after it stops being active. So the period that actually happens is
+`max(every, max_ttl)`, and setting `every` below your `max_ttl` is a way of
+saying "as often as draining allows" — the rotator logs the deferral rather
+than treating it as a fault.
 
-If you do have to cross over, do it when the rotator has nothing in flight.
-Every `rotation.done` line in Workers Logs carries an `outstanding` field
-saying what the record still holds; the moment to act is when it reads
-`nothing`.
+### Changing which secret the broker uses
+
+Nothing special. The rotator keeps no record of which secret it was pointed at,
+because it keeps no records at all — it reads the secret the settings name, and
+acts on what the comment says. Point `cloudflare_token_secret` somewhere else
+and the next turn simply reads the new one.
+
+The new secret does need the comment, as above. A secret with no marker is one
+the rotator refuses rather than guesses at.
+
+### Watch for this one line
 
 ```
-{"event":"rotation.done","outstanding":"nothing"}                      ← safe
-{"event":"rotation.done","outstanding":"a swap in flight"}             ← not
-{"event":"rotation.done","outstanding":"a swap in flight, 1 token draining"}
+{"event":"rotation.slot_running_out","slot":"...","hours_left":...}
 ```
 
-`rotation.done` on its own does not say this, and neither does the absence of
-`rotation.waiting`: a turn that has just swapped finishes with the swap
-outstanding, because the handover is still to come, and `rotation.waiting`
-doesn't appear until a handover is two hours overdue.
-
-The cron can fire while you work, so take the rotator down first rather than
-racing it — `token_rotation = null` and an apply removes the Worker and its
-cron, and nothing can start a swap after that.
-
-If the record is lost mid-swap anyway, nothing breaks and the broker keeps
-serving on whichever token the secret holds — but rotation stops. The rotator
-falls back to the names, finds the copy and the token it was replacing both
-under the prefix, and refuses to guess, logging `rotation.unidentified` every
-turn. Leave exactly one: see which one the secret holds, delete the other once
-whatever R2 credentials it fathered have expired, and the next turn adopts it.
+A slot that is no longer being rotated will eventually expire, and that is
+unrecoverable. This fires on every turn where it's true — including frozen and
+draining ones, which is exactly when it creeps up — and a full rotation-runway
+before the token actually dies, so at normal settings it's days of warning.
 
 ### Upgrading an existing deployment
 
 Two applies, in this order:
 
 ```sh
-tofu apply                        # upgrade the broker, with token_rotation still null
+tofu apply                             # upgrade the broker, token_rotation still null
 tofu apply -var-file=rotation.tfvars   # then add token_rotation
 ```
 
 The first is only needed if you're also moving to a release that ships the
-rotator; after that, adding `token_rotation` is a single apply. The broker is
-not modified by turning rotation on — it gains no binding and no setting.
+rotator; after that, adding `token_rotation` is a single apply. The rotator has
+no Durable Object, so it deploys in one step — a Worker that binds one can't,
+because the class has to exist before a version can bind it.
+
+Turning rotation on changes nothing about the broker: no new binding, no new
+setting. It records its mints into the namespace it already has, whether or not
+a rotator is reading them — which is why the Free-plan write limit above
+applies either way, and why there is no window where a freshly-enabled rotator
+sees an empty ledger and mistakes it for a drained slot.
 
 See the [rotator's README](../../crates/cloudflare-sts-cron) for what it logs
 and what it can't do.

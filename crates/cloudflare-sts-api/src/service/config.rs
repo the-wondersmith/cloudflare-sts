@@ -35,7 +35,7 @@ use cloudflare::v4::{
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use tracing::warn;
-use worker::{Env, Error, SecretStore, js_sys, wasm_bindgen::JsValue};
+use worker::{Env, Error, SecretStore, js_sys, kv::KvStore, wasm_bindgen::JsValue};
 
 use super::authz::{Authz, Verdict};
 use crate::oidc::{Provider, Providers, check_url};
@@ -88,6 +88,9 @@ pub struct Config {
     policy: Arc<PolicyConfig>,
     /// The account tokens are minted in, and its API.
     cloudflare: CloudflareConfig,
+    /// The same namespace the policy comes from, kept open so each mint can be
+    /// recorded in it for the rotator. See [`ledger`](super::ledger).
+    ledger: KvStore,
 }
 
 impl Config {
@@ -101,7 +104,12 @@ impl Config {
     pub async fn load(env: &Env) -> worker::Result<Self> {
         let cloudflare = CloudflareConfig::from_env(env)?;
         let policy = load_policy(env, cloudflare.account_id()).await?;
-        Ok(Self { policy, cloudflare })
+        let ledger = env.kv(POLICY_BINDING)?;
+        Ok(Self {
+            policy,
+            cloudflare,
+            ledger,
+        })
     }
 
     /// The policy.
@@ -112,6 +120,11 @@ impl Config {
     /// The account tokens are minted in, and its API.
     pub fn cloudflare(&self) -> &CloudflareConfig {
         &self.cloudflare
+    }
+
+    /// Where each mint is recorded for the rotator.
+    pub fn ledger(&self) -> &KvStore {
+        &self.ledger
     }
 }
 

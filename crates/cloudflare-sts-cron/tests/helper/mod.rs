@@ -2,10 +2,14 @@
 //! handful of calls that drive the rotator through `wrangler dev`.
 //!
 //! The rotator has no public surface, so there is nothing to call but its
-//! cron. Each scenario is a sequence of turns against a world the test sets
-//! up: `tokens` is what the account holds, `secrets` is the Secrets Store the
-//! broker's binding reads, and the test moves `last_used_on` to stand in for
-//! the broker picking a token up.
+//! cron. Each scenario is a world the test sets up and then one or more turns
+//! against it: `tokens` is what the account holds, `secrets` is the Secrets
+//! Store the broker's binding reads, and `ledger` is what the broker has
+//! recorded about the credentials it minted.
+//!
+//! The ledger is the one piece that isn't served from here. The rotator reads
+//! it through a KV binding rather than over the API, so it goes in through the
+//! `fetch` handler a `stand-ins` build has for exactly that.
 //!
 //! All IDs, tokens and keys are made up.
 
@@ -36,19 +40,24 @@ pub const ACCOUNT_ID: &str = "0123456789abcdef0123456789abcdef";
 pub const STORE_ID: &str = "00000000000000000000000000000000";
 pub const SECRET_NAME: &str = "cloudflare-token";
 
-/// The rotator's own token, as wrangler.toml binds it.
+/// The two slots, as wrangler.toml's `CLOUDFLARE_STS_CRON_ROTATION` names
+/// them. The rotator takes these as settings; it never discovers them.
+pub const SLOT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub const SLOT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// The rotator's own token, as wrangler.toml binds it, and the ID it verifies
+/// as. Deliberately neither slot: the rotator refuses a turn where it would be
+/// rolling the credential it is making the call with.
 pub const ROTATOR_TOKEN: &str = "test-rotator-token";
+pub const ROTATOR_TOKEN_ID: &str = "cccccccccccccccccccccccccccccccc";
 
-/// The broker's URL, which the settings carry as `issuer`. Its digest is what
-/// the prefix below ends with.
-pub const BROKER: &str = "http://127.0.0.1:8790";
-
-/// What the rotator recognises its tokens by. Pinned in `rotate.rs`'s own
-/// tests against `broker_prefix(BROKER)`, so the two can't drift.
-pub const PREFIX: &str = "cloudflare-sts-broker:127.0.0.1.de1f5fd1:";
+/// As wrangler.toml's settings have them.
+pub const EVERY: i64 = 30 * 60;
+pub const LIFETIME: i64 = 7 * 24 * 60 * 60;
 
 pub const DAY: i64 = 24 * 60 * 60;
 pub const HOUR: i64 = 60 * 60;
+pub const MINUTE: i64 = 60;
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -84,23 +93,32 @@ fn civil(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// The comment the rotator writes beside a value. Pinned here as a literal
+/// rather than built from the Worker's own code, so that a change to the
+/// marker has to be made in both places deliberately: it is the one field
+/// that says which slot the secret holds.
+pub fn marker(slot: &str) -> String {
+    format!("active slot {slot} — written with the value by cloudflare-sts-cron, do not edit")
+}
+
+/// A ledger key, as the broker writes them: the parent token, the credential's
+/// expiry zero-padded to ten digits, and something to make it unique.
+pub fn ledger_key(slot: &str, expires_at: i64, mint: &str) -> String {
+    format!("child:{slot}:{expires_at:010}:{mint}")
+}
+
 /// A token the account holds.
 #[derive(Clone, Debug)]
 pub struct StoredToken {
     pub id: String,
     pub name: String,
     pub value: String,
+    pub status: String,
     pub policies: Value,
     pub condition: Option<Value>,
     pub issued_on: i64,
+    pub modified_on: i64,
     pub expires_on: Option<i64>,
-    pub last_used_on: Option<i64>,
-    /// A use Cloudflare has recorded but hasn't published yet: it is not in
-    /// any answer until [`World::publishes_the_delayed_use`] moves it into
-    /// `last_used_on`. The field's refresh rate is undocumented, so the
-    /// rotator has to hold up when the mark of its own check of a copy is
-    /// still on its way.
-    pub unpublished_use: Option<i64>,
 }
 
 impl StoredToken {
@@ -109,15 +127,13 @@ impl StoredToken {
         let mut out = json!({
             "id": self.id,
             "name": self.name,
-            "status": "active",
+            "status": self.status,
             "issued_on": stamp(self.issued_on),
+            "modified_on": stamp(self.modified_on),
             "policies": self.policies,
         });
         if let Some(at) = self.expires_on {
             out["expires_on"] = stamp(at).into();
-        }
-        if let Some(at) = self.last_used_on {
-            out["last_used_on"] = stamp(at).into();
         }
         if let Some(condition) = &self.condition {
             out["condition"] = condition.clone();
@@ -157,75 +173,90 @@ pub struct World {
     /// out loud, which is the only thing that proves the secret is unchanged.
     pub patch_refuses: bool,
     /// Apply the patch and then answer `500`: a write that landed whose answer
-    /// was lost, which the rotator cannot tell from one that never happened.
+    /// was lost. The whole point of the marker is that the next turn can tell.
     pub patch_unanswered: bool,
-    /// Refuse every token delete with a `500`, to leave discards failing.
-    pub delete_fails: bool,
-    /// Refuse token creation.
-    pub create_fails: bool,
-    /// Mint the token and then answer `500`: a create that happened and whose
-    /// answer never came back, which is the one way the rotator can be left
-    /// with a copy no record names.
-    pub create_unanswered: bool,
-    /// Record what a `tokens/verify` uses without publishing it, so a copy
-    /// comes back with no `last_used_on` at all until the test says otherwise.
-    pub verify_publishes_late: bool,
-    /// Answer the token listing `200` with a null `result`: an answer with
-    /// nothing in it, which is not the same as an account with no tokens.
-    pub list_says_nothing: bool,
-    /// How many tokens the stand-in has minted, for unique IDs.
-    pub minted: usize,
+    /// Refuse to roll a slot.
+    pub roll_fails: bool,
+    /// Roll it, and answer with a value that verifies as some other token: a
+    /// roll that produced the wrong credential.
+    pub roll_returns_a_stranger: bool,
+    /// Refuse to extend a slot's expiry.
+    pub extend_fails: bool,
+    /// How many values the stand-in has rolled, for unique ones.
+    pub rolled: usize,
+}
+
+/// The policies a slot holds. Two slots get the same grants with different
+/// policy IDs, which is what the real API does and what the rotator has to
+/// see through.
+fn policies(policy_id: &str, group: &str) -> Value {
+    json!([{
+        "id": policy_id,
+        "effect": "allow",
+        "permission_groups": [{ "id": group, "name": "Workers R2 Storage Write", "meta": {} }],
+        "resources": { "com.cloudflare.api.account.0123456789abcdef0123456789abcdef": "*" },
+    }])
 }
 
 impl World {
-    /// Clears everything and puts one token in the account, under the broker's
-    /// prefix, with the secret pointing at it: a deployment that has been
-    /// renamed and is ready to roll.
-    pub fn ready(&mut self, issued_on: i64) -> String {
+    /// Clears everything and sets up a deployment mid-life: both slots live
+    /// and granting the same things, the secret holding slot A's value and
+    /// saying so, and nothing outstanding against either.
+    ///
+    /// `flipped_at` is when slot A was last prepared, which is the only thing
+    /// the rotator reads a rotation's due date from.
+    pub fn ready(&mut self, flipped_at: i64) {
         *self = World::default();
-        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1".to_string();
+
+        // The rotator's own token. Neither slot, which is what lets a turn
+        // run at all.
         self.tokens.insert(
-            id.clone(),
+            ROTATOR_TOKEN_ID.into(),
             StoredToken {
-                id: id.clone(),
-                name: format!("{PREFIX}adopted"),
-                value: "broker-token-value".into(),
-                policies: json!([{
-                    "id": "pol-1",
-                    "effect": "allow",
-                    "permission_groups": [{ "id": "pg-1", "name": "Workers Scripts Write", "meta": {} }],
-                    "resources": { "com.cloudflare.api.account.0123456789abcdef0123456789abcdef": "*" },
-                }]),
+                id: ROTATOR_TOKEN_ID.into(),
+                name: "cloudflare-sts-rotator".into(),
+                value: ROTATOR_TOKEN.into(),
+                status: "active".into(),
+                policies: policies("pol-rotator", "pg-tokens-write"),
                 condition: None,
-                issued_on,
+                issued_on: flipped_at - 30 * DAY,
+                modified_on: flipped_at - 30 * DAY,
                 expires_on: None,
-                last_used_on: Some(issued_on),
-                unpublished_use: None,
             },
         );
+
+        // Slot A: active, written when it was prepared and not since.
+        self.slot(SLOT_A, "slot-a-value", flipped_at, "pol-on-a");
+        // Slot B: idle, prepared one period before A.
+        self.slot(SLOT_B, "slot-b-value", flipped_at - EVERY, "pol-on-b");
+
         self.secrets.insert(
             "sec-1".into(),
             StoredSecret {
                 id: "sec-1".into(),
                 name: SECRET_NAME.into(),
-                value: "broker-token-value".into(),
+                value: "slot-a-value".into(),
                 scopes: Some(vec!["workers".into()]),
-                comment: Some("the broker's token".into()),
+                comment: Some(marker(SLOT_A)),
             },
         );
-        id
     }
 
-    /// The tokens carrying the rotator's prefix, oldest first.
-    pub fn mine(&self) -> Vec<StoredToken> {
-        let mut out: Vec<_> = self
-            .tokens
-            .values()
-            .filter(|token| token.name.starts_with(PREFIX))
-            .cloned()
-            .collect();
-        out.sort_by_key(|token| token.issued_on);
-        out
+    fn slot(&mut self, id: &str, value: &str, prepared_at: i64, policy_id: &str) {
+        self.tokens.insert(
+            id.into(),
+            StoredToken {
+                id: id.into(),
+                name: format!("cloudflare-sts broker slot {}", &id[..1]),
+                value: value.into(),
+                status: "active".into(),
+                policies: policies(policy_id, "pg-r2-write"),
+                condition: None,
+                issued_on: prepared_at - 60 * DAY,
+                modified_on: prepared_at,
+                expires_on: Some(prepared_at + LIFETIME),
+            },
+        );
     }
 
     /// The token the secret holds, if the account still has it.
@@ -234,32 +265,28 @@ impl World {
         self.tokens.values().find(|t| &t.value == value).cloned()
     }
 
-    /// Stands in for the broker picking up whatever the secret holds: the
-    /// token's `last_used_on` moves, which is the only thing the rotator reads
-    /// a handover from.
-    pub fn broker_uses_the_secret(&mut self, at: i64) {
-        let Some(bound) = self.bound() else { return };
-        if let Some(token) = self.tokens.get_mut(&bound.id) {
-            token.last_used_on = Some(at);
-        }
+    /// What the secret's comment says is in it.
+    pub fn marked(&self) -> Option<String> {
+        self.secrets.values().next()?.comment.clone()
     }
 
-    /// Cloudflare catches up: every use it had recorded and not shown is now
-    /// in `last_used_on`. What surfaces is the moment of the use, not the
-    /// moment it surfaced — so a check the rotator made turns ago arrives
-    /// carrying that turn's timestamp, and must not be read as the broker's.
-    pub fn publishes_the_delayed_use(&mut self) {
-        for token in self.tokens.values_mut() {
-            if let Some(at) = token.unpublished_use.take() {
-                token.last_used_on = Some(at);
-            }
-        }
+    pub fn token(&self, id: &str) -> StoredToken {
+        self.tokens.get(id).cloned().expect("the token is there")
     }
 
     pub fn calls(&self, method: &str, needle: &str) -> Vec<Recorded> {
         self.requests
             .iter()
             .filter(|r| r.method == method && r.path.contains(needle))
+            .cloned()
+            .collect()
+    }
+
+    /// Every call that would have changed either slot.
+    pub fn writes_to(&self, slot: &str) -> Vec<Recorded> {
+        self.requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.contains(&format!("tokens/{slot}")))
             .cloned()
             .collect()
     }
@@ -303,64 +330,29 @@ fn ensure_server() {
     });
 }
 
-/// Starts the stand-in and clears the rotator's Durable Object, so each
-/// scenario begins from nothing.
+/// Starts the stand-in and empties the mint ledger, so each scenario begins
+/// from a ledger it has described in full.
 pub async fn start() {
     ensure_server();
-    reset_state().await;
+    ledger(&[]).await;
     world().requests.clear();
 }
 
-/// Clears the Durable Object, over the `fetch` handler a `stand-ins` build
-/// has for exactly this.
-pub async fn reset_state() {
-    let response = reqwest::Client::new()
-        .get(ROTATOR)
-        .send()
-        .await
-        .expect("the rotator answers");
-    assert!(
-        response.status().is_success(),
-        "the rotator's state should clear"
-    );
-}
-
-/// What the rotator believes, over the same `stand-ins` `fetch` handler.
+/// Puts exactly these keys in the mint ledger, clearing whatever was there.
 ///
-/// Most of a turn's correctness is in the record rather than in the account:
-/// which token it thinks is the broker's, whether a swap is still in flight,
-/// what it is draining. Reading it back beats inferring it from token
-/// listings, which is how a test ends up passing for the wrong reason.
-pub async fn record() -> Value {
+/// Over the `fetch` handler a `stand-ins` build has: the ledger is a KV
+/// binding, so it is the one thing a test can't set up through the stand-in
+/// for Cloudflare's API.
+pub async fn ledger(keys: &[String]) {
     let response = reqwest::Client::new()
-        .get(format!("{ROTATOR}/state"))
-        .send()
-        .await
-        .expect("the rotator answers");
-    assert!(
-        response.status().is_success(),
-        "the rotator's state should be readable"
-    );
-    let body = response.text().await.expect("a body");
-    serde_json::from_str(&body).unwrap_or_else(|why| panic!("state isn't JSON: {why}: {body}"))
-}
-
-/// Puts a record in place before a turn, over the same `stand-ins` handler.
-///
-/// For the states wall clock stands in the way of: a replaced token's window
-/// is a full overlap long, so a test can't wait one out, and the rotator takes
-/// its floor from its own clock rather than anything the stand-in can say.
-pub async fn seed(record: Value) -> Value {
-    let response = reqwest::Client::new()
-        .post(format!("{ROTATOR}/seed"))
-        .body(record.to_string())
+        .post(ROTATOR)
+        .json(&keys)
         .send()
         .await
         .expect("the rotator answers");
     let status = response.status();
     let body = response.text().await.expect("a body");
-    assert!(status.is_success(), "the record should be seeded: {body}");
-    record
+    assert!(status.is_success(), "the ledger should be seeded: {body}");
 }
 
 /// One turn of the cron.
@@ -435,110 +427,81 @@ async fn cloudflare(
         )
     };
 
-    // GET /tokens/verify — who the caller is. The rotator only ever asks this
-    // about a copy it has just made, to prove the copy works.
+    // GET /tokens/verify — who the caller is. Asked twice a turn: once for the
+    // rotator's own token, so it can refuse to roll itself, and once for a
+    // value it has just rolled, to prove it works and is the token it meant.
     if method == Method::GET && path == format!("{acct}/tokens/verify") {
         return match world.tokens.values().find(|t| t.value == auth).cloned() {
-            Some(token) => {
-                // Using a token is what moves its `last_used_on`. Dated a
-                // minute back, because Cloudflare doesn't say how promptly the
-                // field follows a use — and because a whole scenario here runs
-                // inside one second, which would otherwise make the rotator's
-                // own use of a copy indistinguishable from the broker's.
-                let used_at = now() - 60;
-                let late = world.verify_publishes_late;
-                if let Some(held) = world.tokens.get_mut(&token.id) {
-                    if late {
-                        held.unpublished_use = Some(used_at);
-                    } else {
-                        held.last_used_on = Some(used_at);
-                    }
-                }
-                ok(json!({ "id": token.id, "status": "active" }))
+            Some(token) if token.status == "active" => {
+                ok(json!({ "id": token.id, "status": token.status }))
             }
+            Some(_) => fail(StatusCode::UNAUTHORIZED, "this token is not active"),
             None => fail(StatusCode::UNAUTHORIZED, "invalid token"),
         };
     }
 
-    // GET /tokens — the account's tokens, paged.
-    if method == Method::GET && path == format!("{acct}/tokens") {
-        if world.list_says_nothing {
-            // `200 {"success": true, "result": null}`. Not an account with no
-            // tokens — an answer with nothing in it.
-            return ok(Value::Null);
+    // PUT /tokens/{id}/value — the roll. Changes the value and nothing else.
+    if method == Method::PUT
+        && let Some(id) = path
+            .strip_prefix(&format!("{acct}/tokens/"))
+            .and_then(|rest| rest.strip_suffix("/value"))
+    {
+        if world.roll_fails {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "the roll failed");
         }
-        let page: usize = query.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
-        let per: usize = query
-            .get("per_page")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(50);
-        let all: Vec<Value> = world.tokens.values().map(StoredToken::full).collect();
-        let start = (page - 1) * per;
-        let slice: Vec<Value> = all.into_iter().skip(start).take(per).collect();
-        return ok(Value::Array(slice));
+        if !world.tokens.contains_key(id) {
+            return fail(StatusCode::NOT_FOUND, "no such token");
+        }
+        world.rolled += 1;
+        let n = world.rolled;
+        let value = format!("rolled-value-{n}");
+        let stranger = world.roll_returns_a_stranger;
+        let token = world.tokens.get_mut(id).expect("just checked");
+        // Everything but the value is left alone, which is what makes rolling
+        // safe to do to a token whose policies must not be restated.
+        token.value = value.clone();
+        if stranger {
+            // The call answers with a value belonging to something else. The
+            // rotator must not write that into the secret.
+            //
+            // `result` is the value itself, bare, not an object wrapping it:
+            // that is how Cloudflare answers a roll.
+            return ok(json!(ROTATOR_TOKEN));
+        }
+        return ok(json!(value));
     }
 
-    // POST /tokens — a copy.
-    if method == Method::POST && path == format!("{acct}/tokens") {
-        if world.create_fails {
-            return fail(StatusCode::INTERNAL_SERVER_ERROR, "create failed");
+    // PUT /tokens/{id} — the update, which is only ever used to move the
+    // expiry out. It must not disturb the value.
+    if method == Method::PUT
+        && let Some(id) = path.strip_prefix(&format!("{acct}/tokens/"))
+        && !id.contains('/')
+    {
+        if world.extend_fails {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "the update failed");
         }
-        // Cloudflare assigns policy IDs and names the permission groups
-        // itself; a request that hands them back is one it refuses.
-        let policies = body["policies"].as_array().cloned().unwrap_or_default();
-        if policies.is_empty() {
-            return fail(StatusCode::BAD_REQUEST, "policies must not be empty");
-        }
-        for policy in &policies {
-            if !policy["id"].is_null() {
-                return fail(StatusCode::BAD_REQUEST, "policy id is read-only");
-            }
-            for group in policy["permission_groups"].as_array().into_iter().flatten() {
-                if !group["name"].is_null() || !group["meta"].is_null() {
-                    return fail(
-                        StatusCode::BAD_REQUEST,
-                        "permission group name and meta are read-only",
-                    );
-                }
-            }
-        }
-        world.minted += 1;
-        let n = world.minted;
-        let id = format!("copy{n:028}");
-        let value = format!("copy-value-{n}");
-        let token = StoredToken {
-            id: id.clone(),
-            name: body["name"].as_str().unwrap_or_default().to_string(),
-            value: value.clone(),
-            policies: Value::Array(policies),
-            condition: body.get("condition").cloned().filter(|v| !v.is_null()),
-            issued_on: now(),
-            expires_on: None,
-            last_used_on: None,
-            unpublished_use: None,
-        };
-        world.tokens.insert(id.clone(), token);
-        if world.create_unanswered {
-            // The token exists; the caller just never finds out. All the
-            // rotator is left with is the name it wrote down beforehand.
-            return fail(StatusCode::INTERNAL_SERVER_ERROR, "create answered nothing");
-        }
-        return ok(json!({ "id": id, "value": value, "status": "active" }));
-    }
-
-    // GET and DELETE /tokens/{id}
-    if let Some(id) = path.strip_prefix(&format!("{acct}/tokens/")) {
-        let Some(token) = world.tokens.get(id).cloned() else {
+        let Some(token) = world.tokens.get_mut(id) else {
             return fail(StatusCode::NOT_FOUND, "no such token");
         };
-        if method == Method::DELETE {
-            if world.delete_fails {
-                return fail(StatusCode::INTERNAL_SERVER_ERROR, "delete failed");
-            }
-            world.tokens.remove(id);
-            return ok(json!({ "id": id }));
+        // Cloudflare refuses an expiry in the past.
+        if let Some(at) = body["expires_on"].as_str() {
+            token.expires_on = Some(parse_stamp(at));
         }
+        if let Some(name) = body["name"].as_str() {
+            token.name = name.to_string();
+        }
+        token.modified_on = now();
         return ok(token.full());
+    }
+
+    // GET /tokens/{id}
+    if method == Method::GET
+        && let Some(id) = path.strip_prefix(&format!("{acct}/tokens/"))
+    {
+        return match world.tokens.get(id) {
+            Some(token) => ok(token.full()),
+            None => fail(StatusCode::NOT_FOUND, "no such token"),
+        };
     }
 
     // GET /secrets_store/stores/{store}/secrets — by name.
@@ -564,50 +527,89 @@ async fn cloudflare(
     }
 
     // PATCH /secrets_store/stores/{store}/secrets/{id} — the write.
-    if let Some(id) = path.strip_prefix(&format!("{secrets_path}/")) {
-        if method == Method::PATCH {
-            if world.patch_refuses {
-                return (
-                    StatusCode::OK,
-                    Json(json!({
-                        "success": false,
-                        "errors": [{ "code": 1000, "message": "refused" }],
-                        "messages": [],
-                        "result": Value::Null,
-                    })),
-                );
-            }
-            if let Some(status) = world.patch_status {
-                return fail(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    "the store said no",
-                );
-            }
-            let Some(secret) = world.secrets.get_mut(id) else {
-                return fail(StatusCode::NOT_FOUND, "no such secret");
-            };
-            if let Some(value) = body["value"].as_str() {
-                secret.value = value.to_string();
-            }
-            // A patch that named scopes must not drop them.
-            if let Some(scopes) = body["scopes"].as_array() {
-                secret.scopes = Some(
-                    scopes
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                );
-            }
-            let id = secret.id.clone();
-            if world.patch_unanswered {
-                // Applied, and the caller never finds out. The rotator can't
-                // tell this from a write that never happened, and can't ask
-                // the secret what it holds.
-                return fail(StatusCode::INTERNAL_SERVER_ERROR, "the store said nothing");
-            }
-            return ok(json!({ "id": id }));
+    if method == Method::PATCH
+        && let Some(id) = path.strip_prefix(&format!("{secrets_path}/"))
+    {
+        if world.patch_refuses {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "success": false,
+                    "errors": [{ "code": 1000, "message": "refused" }],
+                    "messages": [],
+                    "result": Value::Null,
+                })),
+            );
         }
+        if let Some(status) = world.patch_status {
+            return fail(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                "the store said no",
+            );
+        }
+        let unanswered = world.patch_unanswered;
+        let Some(secret) = world.secrets.get_mut(id) else {
+            return fail(StatusCode::NOT_FOUND, "no such secret");
+        };
+        // The value and the comment move together or not at all, which is the
+        // property the whole design rests on.
+        if let Some(value) = body["value"].as_str() {
+            secret.value = value.to_string();
+        }
+        if let Some(comment) = body["comment"].as_str() {
+            secret.comment = Some(comment.to_string());
+        }
+        // A patch that named scopes must not drop them.
+        if let Some(scopes) = body["scopes"].as_array() {
+            secret.scopes = Some(
+                scopes
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+            );
+        }
+        let id = secret.id.clone();
+        if unanswered {
+            // Applied, and the caller never finds out. The next turn has to
+            // work out that it landed, from the comment alone.
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "the store said nothing");
+        }
+        return ok(json!({ "id": id }));
     }
 
     fail(StatusCode::NOT_FOUND, "the stand-in doesn't serve that")
+}
+
+/// The seconds an RFC 3339 stamp names. Only the shape [`stamp`] writes.
+fn parse_stamp(at: &str) -> i64 {
+    let bytes = at.as_bytes();
+    let num = |from: usize, to: usize| -> i64 { at[from..to].parse().unwrap_or(0) };
+    if bytes.len() < 19 {
+        return 0;
+    }
+    let (y, m, d) = (num(0, 4), num(5, 7), num(8, 10));
+    let (hh, mm, ss) = (num(11, 13), num(14, 16), num(17, 19));
+    // Days from civil, the inverse of `civil` above.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + hh * 3600 + mm * 60 + ss
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stand-in reads back what it writes, or a scenario that turns on an
+    /// expiry is asserting against noise.
+    #[test]
+    fn reads_back_the_timestamps_it_writes() {
+        for at in [0, 1_796_420_997, 946_684_800, 2_000_000_000] {
+            assert_eq!(parse_stamp(&stamp(at)), at, "{at} -> {}", stamp(at));
+        }
+    }
 }

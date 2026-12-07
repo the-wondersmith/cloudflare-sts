@@ -8,21 +8,23 @@
 # Its token is not the broker's. That is the point of the split: "Secrets
 # Store Write" sits on a credential nothing public ever touches, and the
 # broker's token keeps exactly the permissions it had.
+#
+# It has no Durable Object, and so it deploys in one step. What a turn needs
+# to know — which of the two slots the broker is currently using — is recorded
+# in the target secret's own comment, written in the same call as the value.
+# A Worker that binds a Durable Object can't be created in a single apply:
+# the class has to exist before a version can bind it, which meant uploading a
+# throwaway version first and migrating. None of that is needed now.
 
 locals {
   rotation = var.token_rotation != null
-
-  # Which backend the Durable Object class is created with. SQLite unless the
-  # deployment asks otherwise, because a new key-value-backed namespace can
-  # only be created on an account that already has one.
-  rotator_sqlite = var.rotator_state_backend == "sqlite"
 
   # Durations in seconds, for the bounds the Worker also checks. No user
   # functions: the module has to plan under Terraform as well as OpenTofu.
   rotation_seconds = local.rotation ? {
     for key, value in {
-      every   = var.token_rotation.every
-      overlap = var.token_rotation.overlap
+      every    = var.token_rotation.every
+      lifetime = var.token_rotation.lifetime
       } : key => (
       tonumber(try(regex("([0-9]+)d", value)[0], 0)) * 86400 +
       tonumber(try(regex("([0-9]+)h", value)[0], 0)) * 3600 +
@@ -31,8 +33,58 @@ locals {
     )
   } : {}
 
-  rotation_every_seconds   = try(local.rotation_seconds.every, 0)
-  rotation_overlap_seconds = try(local.rotation_seconds.overlap, 0)
+  rotation_every_seconds    = try(local.rotation_seconds.every, 0)
+  rotation_lifetime_seconds = try(local.rotation_seconds.lifetime, 0)
+  rotation_every_minutes    = local.rotation_every_seconds / 60
+  rotation_every_hours      = local.rotation_every_seconds / 3600
+
+  # The cron is *generated* from `every` rather than written beside it, so the
+  # two cannot drift apart. They are the same knob.
+  #
+  # Before this, `every` was a floor the Worker checked and the cron was a
+  # separate constant, and nothing stopped them disagreeing: `every = "30m"`
+  # against an hourly cron gave a half-hour setting that could only ever
+  # happen hourly. Deriving one from the other makes that unrepresentable.
+  #
+  # Which means `every` has to be a period a cron can express: a whole number
+  # of minutes dividing an hour, or a whole number of hours dividing a day.
+  # Anything else is refused at plan time rather than silently rounded.
+  rotation_cron_ok = (
+    local.rotation_every_seconds % 60 == 0 &&
+    (
+      local.rotation_every_seconds < 3600
+      ? 60 % local.rotation_every_minutes == 0
+      : local.rotation_every_seconds % 3600 == 0 && 24 % local.rotation_every_hours == 0
+    )
+  )
+
+  # Anchored so the sub-hour case keeps firing at :37 among its other minutes,
+  # which is what holds it clear of the broker's cleanup at :17. Taking the
+  # anchor modulo the step makes the list ascending without wrapping, so it
+  # needs no sorting and carries no leading zeros.
+  rotation_cron = (
+    !local.rotation ? null :
+    local.rotation_every_seconds < 3600
+    ? format("%s * * * *", join(",", [
+      for i in range(60 / local.rotation_every_minutes) :
+      tostring(37 % local.rotation_every_minutes + i * local.rotation_every_minutes)
+    ]))
+    : local.rotation_every_seconds == 3600
+    ? "37 * * * *"
+    : format("37 %s * * *", join(",", [
+      for i in range(24 / local.rotation_every_hours) :
+      tostring(i * local.rotation_every_hours)
+    ]))
+  )
+
+  # How much life a slot needs to be sure of reaching its next preparation.
+  # A slot is written at its own preparation and not again until the next one,
+  # two periods later, and a preparation waits for the other slot to drain
+  # first — at most 24h, the broker's own ceiling on a profile's max_ttl —
+  # plus room for the calls the preparation makes. The Worker computes the
+  # same number from the same parts and refuses its settings if `lifetime`
+  # doesn't clear it.
+  rotation_runway_seconds = 2 * local.rotation_every_seconds + 24 * 3600 + 300
 
   # The settings the rotator reads, as one JSON string. A string rather than a
   # `json` binding so wrangler.toml and Terraform mean the same thing, and the
@@ -41,12 +93,15 @@ locals {
   # `target` is the same secret as the broker's binding, from the same
   # variable, so the two can't come to name different secrets.
   rotation_settings = local.rotation ? jsonencode({
-    every   = var.token_rotation.every
-    overlap = var.token_rotation.overlap
-    issuer  = local.broker_url
+    every    = var.token_rotation.every
+    lifetime = var.token_rotation.lifetime
     target = {
       store_id = var.cloudflare_token_secret.secret_store_id
       name     = var.cloudflare_token_secret.secret_name
+    }
+    slots = {
+      a = var.token_rotation.slots.a
+      b = var.token_rotation.slots.b
     }
   }) : ""
 }
@@ -88,27 +143,35 @@ resource "cloudflare_worker_version" "rotator" {
     # The bounds the Worker checks for itself, so a bad period is a plan
     # error rather than a Worker that refuses its settings an hour later.
     precondition {
-      condition     = local.rotation_every_seconds >= 3 * 86400
-      error_message = "token_rotation.every must be at least 3d: the overlap has to outlive the longest credential the broker hands out, and be at most half of every."
+      condition     = local.rotation_every_seconds >= 60
+      error_message = "token_rotation.every must be at least 1m."
+    }
+
+    # The cron that carries the rotation is generated from `every`, so the two
+    # can never disagree — but that only works for periods a cron can express.
+    precondition {
+      condition     = local.rotation_cron_ok
+      error_message = "token_rotation.every must be a whole number of minutes dividing an hour (1m, 2m, 5m, 10m, 15m, 20m, 30m) or of hours dividing a day (1h, 2h, 3h, 4h, 6h, 8h, 12h, 24h). The cron trigger is generated from it, so the rotation can only run on a period a cron can name."
+    }
+
+    # The failure this guards is the one nothing can repair: an expired token
+    # answers "Token not found" to every write, so a slot that lapses means
+    # building both of them again by hand.
+    precondition {
+      condition     = local.rotation_lifetime_seconds > local.rotation_runway_seconds
+      error_message = "token_rotation.lifetime must outlast two rotation periods plus the longest credential the broker can hand out. Each slot is only written at its own preparation, and the next one is two periods away; a slot that runs out in between expires, and an expired token cannot be revived."
     }
 
     precondition {
-      condition     = local.rotation_every_seconds <= 365 * 86400
-      error_message = "token_rotation.every must be at most 365d."
+      condition     = local.rotation_lifetime_seconds <= 365 * 86400
+      error_message = "token_rotation.lifetime must be at most 365d."
     }
 
-    # 24h is the broker's own cap on a profile's max_ttl, and the replaced
-    # token is the parent of the R2 credentials a profile hands out:
-    # deleting it takes them with it.
-    precondition {
-      condition     = local.rotation_overlap_seconds >= 24 * 3600 + 300
-      error_message = "token_rotation.overlap must be at least 24h5m, longer than the longest credential the replaced token can be the parent of."
-    }
-
-    precondition {
-      condition     = local.rotation_overlap_seconds <= local.rotation_every_seconds / 2
-      error_message = "token_rotation.overlap must be at most half of token_rotation.every."
-    }
+    # Neither slot may be the rotator's own token — rolling it would cut the
+    # rotator off from Cloudflare with no way back — but that can't be checked
+    # here: Secrets Store names the token, and its ID is never in Terraform's
+    # hands. The rotator asks `tokens/verify` who it is and refuses the turn
+    # itself.
 
     # The rotator's own token must not be the broker's. Sharing it would put
     # "Secrets Store Write" back on the credential every public request
@@ -135,23 +198,6 @@ resource "cloudflare_worker_version" "rotator" {
     },
   ]
 
-  # The state is a Durable Object, not Workers KV: the turn has to read the
-  # record, act, and write it back with nothing interleaving, and KV is
-  # eventually consistent and takes one write per key per second.
-  #
-  # The backend is `rotator_state_backend`'s, SQLite unless told otherwise.
-  # Whichever it is, the rotator only ever uses the key-value storage API,
-  # which both backends serve; nothing here reaches for `storage.sql`.
-  #
-  # Chosen once, at the first apply: Cloudflare's storage type "is immutable
-  # once a namespace exists", and flipping a provisioned one is refused with
-  # `storage_type_mismatch`.
-  migrations = {
-    new_tag            = "v1"
-    new_sqlite_classes = local.rotator_sqlite ? ["Rotator"] : null
-    new_classes        = local.rotator_sqlite ? null : ["Rotator"]
-  }
-
   bindings = [
     {
       name = "CLOUDFLARE_STS_CRON_ACCOUNT_ID"
@@ -172,9 +218,13 @@ resource "cloudflare_worker_version" "rotator" {
       secret_name = var.token_rotation.rotator_token_secret.secret_name
     },
     {
-      name       = "CLOUDFLARE_STS_CRON_STATE"
-      type       = "durable_object_namespace"
-      class_name = "Rotator"
+      # The broker's policy namespace, where the broker also records each
+      # credential it mints. The rotator reads those records to tell when a
+      # slot has drained and is safe to roll, and never writes here —
+      # Workers KV has no read-only binding, so that is kept in the Worker.
+      name         = "CLOUDFLARE_STS_CRON_LEDGER_KV"
+      type         = "kv_namespace"
+      namespace_id = cloudflare_workers_kv_namespace.policy.id
     },
   ]
 }
@@ -194,14 +244,22 @@ resource "cloudflare_workers_deployment" "rotator" {
   ]
 }
 
+# Generated from `token_rotation.every`, so the period the settings ask for and
+# the period the rotation actually runs on are one thing rather than two that
+# have to be kept in step.
+#
 # Offset from the broker's cleanup at :17 so the two aren't contending for the
 # same account's token listings.
+#
+# It is still a ceiling rather than a promise: a turn acts only when the idle
+# slot has drained, which takes up to the longest `max_ttl` in the policy. A
+# deferral is logged, not treated as a fault.
 resource "cloudflare_workers_cron_trigger" "rotator" {
   count = local.rotation ? 1 : 0
 
   account_id  = var.account_id
   script_name = cloudflare_worker.rotator[0].name
-  schedules   = [{ cron = "37 * * * *" }]
+  schedules   = [{ cron = local.rotation_cron }]
 
   depends_on = [cloudflare_workers_deployment.rotator]
 }

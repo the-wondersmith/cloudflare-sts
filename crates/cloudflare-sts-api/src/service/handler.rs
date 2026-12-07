@@ -44,8 +44,9 @@ use cloudflare_sts_sdk::v1::{
 use tracing::{error, info, warn};
 use worker::{Date, send::SendFuture};
 
-use super::config::{
-    AccessConfig, BucketPermission, Config, ProfileConfig, ProviderConfig, Refusal,
+use super::{
+    config::{AccessConfig, BucketPermission, Config, ProfileConfig, ProviderConfig, Refusal},
+    ledger,
 };
 use crate::oidc::{self, Jwt};
 
@@ -269,6 +270,30 @@ impl TokenServiceHandler {
                     .result
                     .ok_or_else(|| missing("tokens.verify"))?
                     .id;
+
+                // Recorded before it is minted, never after. The rotator rolls
+                // a token only once this says nothing it fathered is still
+                // alive, and a record written afterwards is one that can be
+                // lost while its credential is live — which is the case that
+                // kills a working credential. Written first, the worst a
+                // failure leaves behind is a record of a mint that never
+                // happened, which only delays a rotation.
+                //
+                // And if it can't be written the credential isn't minted: one
+                // the rotator can't see is one it is free to kill at any
+                // moment, hours later, with nothing tying the outage back to
+                // here.
+                let mint = ledger::mint_id();
+                ledger::record(
+                    self.config.ledger(),
+                    &parent_access_key_id,
+                    expires_on.timestamp().max(0) as u64,
+                    &mint,
+                    now,
+                )
+                .await
+                .map_err(|why| Error::new(ErrorCode::ServerError, why))?;
+
                 let request = R2TempAccessCredsRequest {
                     bucket: bucket.name.clone(),
                     objects: None,
@@ -306,6 +331,9 @@ impl TokenServiceHandler {
                     prefixes = ?prefixes,
                     permission = bucket.permission.as_str(),
                     expires_at = expires_on.timestamp(),
+                    // Ties this request to the ledger key it wrote, so an
+                    // operator can see what is holding up a rotation.
+                    mint = %mint,
                 );
                 Ok(BucketCredentials {
                     access_key_id,

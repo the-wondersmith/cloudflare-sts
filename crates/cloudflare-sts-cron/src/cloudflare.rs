@@ -94,11 +94,21 @@ impl Api {
     }
 }
 
-/// A Cloudflare API failure from the generated client, as the broker words
-/// them.
+/// A Cloudflare API failure from the generated client, worded as
+/// [`failure`] words the hand-rolled calls.
+///
+/// The status alone doesn't say enough to act on: a 403 from `tokens.update`
+/// is a missing permission group, a resource the token can't name, or the
+/// sub-token rule, and only the body distinguishes them. The broker keeps the
+/// status by itself deliberately — its wording reaches a client over HTTP —
+/// but nothing here leaves Workers Logs, so the operator gets what Cloudflare
+/// said.
 pub fn upstream<E: std::fmt::Debug>(what: &str, err: &cloudflare::v4::ApiOpError<E>) -> String {
     let why = match err {
-        cloudflare::v4::ApiOpError::Api(api) => format!("returned {}", api.status),
+        cloudflare::v4::ApiOpError::Api(api) => {
+            let body = serde_json::from_str(&api.body).unwrap_or(Value::Null);
+            failure(api.status, &body)
+        }
         cloudflare::v4::ApiOpError::Transport(err) => err.to_string(),
     };
     format!("Cloudflare: {what}: {why}")

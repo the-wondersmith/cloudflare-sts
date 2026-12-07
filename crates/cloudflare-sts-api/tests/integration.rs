@@ -418,8 +418,27 @@ mod token_exchange_for_jobs_with_a_bucket {
         let t = start().await;
         let res = job_token(&state_repo("state", json!({})), &[]).await;
         let expires_at = res.json()["expires_at"].clone();
+
+        // The mint ID ties this line to the ledger key written just before the
+        // credential was minted, so an operator can tell which request is
+        // holding up a rotation. It is different every time, so it is checked
+        // for shape and then set aside — the rest of the line still has to
+        // match exactly, which is what stops a credential quietly appearing
+        // in it.
+        let mut line = t.audit("r2.issued").await.unwrap();
+        let mint = line
+            .as_object_mut()
+            .expect("the audit line is an object")
+            .remove("mint")
+            .expect("the line should carry a mint id");
+        let mint = mint.as_str().expect("the mint id is a string");
+        assert!(
+            mint.len() == 36 && mint.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "the mint id should be opaque, and no part of any credential: {mint}"
+        );
+
         assert_eq!(
-            t.audit("r2.issued").await.unwrap(),
+            line,
             json!({
                 "level": "INFO",
                 "event": "r2.issued",

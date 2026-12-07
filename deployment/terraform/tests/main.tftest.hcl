@@ -428,8 +428,9 @@ run "rotator_built_beside_the_broker" {
   variables {
     worker_dir = "tests/fixtures/crates/cloudflare-sts-api/out"
     token_rotation = {
-      every                = "30d"
-      overlap              = "25h"
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
@@ -460,8 +461,9 @@ run "rotator_dir_named_outright" {
     worker_dir         = "tests/fixtures/worker"
     rotator_worker_dir = "tests/fixtures/crates/cloudflare-sts-cron/out"
     token_rotation = {
-      every                = "30d"
-      overlap              = "25h"
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
@@ -583,8 +585,9 @@ run "rotator_is_its_own_worker_with_its_own_token" {
 
   variables {
     token_rotation = {
-      every                = "30d"
-      overlap              = "25h"
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
@@ -609,30 +612,37 @@ run "rotator_is_its_own_worker_with_its_own_token" {
     error_message = "the rotator's own token should be a Secrets Store binding, not the broker's token"
   }
 
+  # The ledger: the broker's own policy namespace, which it also records each
+  # mint into. One namespace, named from one resource, so the two Workers
+  # cannot come to read and write different ones.
   assert {
     condition = anytrue([
       for b in cloudflare_worker_version.rotator[0].bindings :
-      b.name == "CLOUDFLARE_STS_CRON_STATE" && b.type == "durable_object_namespace" && b.class_name == "Rotator"
+      b.name == "CLOUDFLARE_STS_CRON_LEDGER_KV" && b.type == "kv_namespace" &&
+      b.namespace_id == cloudflare_workers_kv_namespace.policy.id
     ])
-    error_message = "the rotator's state should be a Durable Object"
+    error_message = "the rotator should read the same KV namespace the broker writes its mints to"
   }
 
-  # SQLite-backed unless asked otherwise: the key-value backend is only for
-  # accounts that already have one, and SQLite is what keeps this on the
-  # Workers Free plan.
+  # No Durable Object, and so no migration and no two-phase upload. This is
+  # what lets the rotator be created in a single apply: a version can only
+  # bind a Durable Object class that already exists, so a Worker that had one
+  # needed a throwaway version uploaded first to create it.
   assert {
-    condition     = length(cloudflare_worker_version.rotator[0].migrations.new_sqlite_classes) == 1 && cloudflare_worker_version.rotator[0].migrations.new_sqlite_classes[0] == "Rotator"
-    error_message = "the Durable Object class should be created SQLite-backed by default"
-  }
-
-  assert {
-    condition     = cloudflare_worker_version.rotator[0].migrations.new_classes == null
-    error_message = "the key-value backend should not be asked for unless it was chosen"
+    condition     = cloudflare_worker_version.rotator[0].migrations == null
+    error_message = "the rotator should need no Durable Object migration"
   }
 
   assert {
-    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "37 * * * *"
-    error_message = "the rotator should run on its own cron, offset from the broker's"
+    condition     = length([for b in cloudflare_worker_version.rotator[0].bindings : b if b.type == "durable_object_namespace"]) == 0
+    error_message = "the rotator should bind no Durable Object"
+  }
+
+  # Generated from `every`, so the two can't disagree. At 30m that is twice an
+  # hour, still holding the :37 slot that keeps it off the broker's cleanup.
+  assert {
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "7,37 * * * *"
+    error_message = "the cron should be generated from token_rotation.every"
   }
 
   # The settings name the same secret as the broker's own binding, from the
@@ -642,10 +652,12 @@ run "rotator_is_its_own_worker_with_its_own_token" {
       for b in cloudflare_worker_version.rotator[0].bindings :
       b.name == "CLOUDFLARE_STS_CRON_ROTATION" &&
       jsondecode(b.text).target.name == "cloudflare-sts-cloudflare-token" &&
-      jsondecode(b.text).every == "30d" &&
-      jsondecode(b.text).issuer == "https://cloudflare-sts-api.example.workers.dev"
+      jsondecode(b.text).every == "30m" &&
+      jsondecode(b.text).lifetime == "7d" &&
+      jsondecode(b.text).slots.a == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" &&
+      jsondecode(b.text).slots.b == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     ])
-    error_message = "the rotator's settings should name the broker's secret and its issuer"
+    error_message = "the rotator's settings should name the broker's secret and both slots"
   }
 
   # The broker is untouched: no new binding, and nothing about rotation.
@@ -660,8 +672,9 @@ run "rejects_a_rotation_period_that_is_too_short" {
 
   variables {
     token_rotation = {
-      every                = "2d"
-      overlap              = "25h"
+      every                = "30s"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
@@ -669,13 +682,18 @@ run "rejects_a_rotation_period_that_is_too_short" {
   expect_failures = [cloudflare_worker_version.rotator]
 }
 
-run "rejects_an_overlap_shorter_than_the_credentials_it_must_outlive" {
+# Each slot is written only at its own preparation, and the next one is two
+# periods away. A lifetime that doesn't cover that gap, plus the longest
+# credential the broker can father, is a slot that expires between
+# preparations — and an expired token cannot be revived.
+run "rejects_a_lifetime_that_doesnt_reach_the_next_preparation" {
   command = plan
 
   variables {
     token_rotation = {
-      every                = "30d"
-      overlap              = "2h"
+      every                = "30m"
+      lifetime             = "2h"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
@@ -683,18 +701,53 @@ run "rejects_an_overlap_shorter_than_the_credentials_it_must_outlive" {
   expect_failures = [cloudflare_worker_version.rotator]
 }
 
-run "rejects_an_overlap_more_than_half_the_period" {
+# The bound moves with `every`, rather than being a constant: a lifetime that
+# is plenty at a half-hour period is not at a three-day one.
+run "rejects_a_lifetime_that_a_longer_period_outgrew" {
   command = plan
 
   variables {
     token_rotation = {
-      every                = "4d"
-      overlap              = "3d"
+      every                = "3d"
+      lifetime             = "5d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
 
   expect_failures = [cloudflare_worker_version.rotator]
+}
+
+# Two names for one token would read as a working rotation right up until the
+# first preparation rolled the token the broker is using.
+run "rejects_two_slots_that_are_one_token" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [var.token_rotation]
+}
+
+run "rejects_a_slot_that_isnt_a_token_id" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "not-a-token-id" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [var.token_rotation]
 }
 
 # Sharing the token would put "Secrets Store Write" back on the credential the
@@ -705,8 +758,9 @@ run "rejects_sharing_the_brokers_token" {
 
   variables {
     token_rotation = {
-      every                = "30d"
-      overlap              = "25h"
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-cloudflare-token" }
     }
   }
@@ -720,7 +774,8 @@ run "rejects_a_period_that_isnt_a_duration" {
   variables {
     token_rotation = {
       every                = "1 month"
-      overlap              = "25h"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
@@ -728,38 +783,90 @@ run "rejects_a_period_that_isnt_a_duration" {
   expect_failures = [var.token_rotation]
 }
 
-# The backend is switchable for an account that already has a key-value-backed
-# namespace, which is the only kind that may create another. It is chosen once:
-# Cloudflare's storage type is immutable once the namespace exists.
-run "state_backend_can_be_key_value" {
+# The period the settings ask for and the period the rotation runs on are one
+# knob. These pin the generated cron for each shape it can take.
+run "generates_the_cron_from_the_period" {
   command = plan
 
   variables {
-    rotator_state_backend = "key_value"
     token_rotation = {
-      every                = "30d"
-      overlap              = "25h"
+      every                = "15m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
       rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
     }
   }
 
   assert {
-    condition     = length(cloudflare_worker_version.rotator[0].migrations.new_classes) == 1 && cloudflare_worker_version.rotator[0].migrations.new_classes[0] == "Rotator"
-    error_message = "the Durable Object class should be created key-value-backed when asked for"
-  }
-
-  assert {
-    condition     = cloudflare_worker_version.rotator[0].migrations.new_sqlite_classes == null
-    error_message = "only one backend should be named"
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "7,22,37,52 * * * *"
+    error_message = "a quarter-hour period should fire four times an hour, on the :37 phase"
   }
 }
 
-run "rejects_a_state_backend_that_isnt_a_backend" {
+run "generates_an_hourly_cron" {
   command = plan
 
   variables {
-    rotator_state_backend = "postgres"
+    token_rotation = {
+      every                = "1h"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
   }
 
-  expect_failures = [var.rotator_state_backend]
+  assert {
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "37 * * * *"
+    error_message = "an hourly period should be the plain hourly cron"
+  }
+}
+
+run "generates_a_multi_hour_cron" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "6h"
+      lifetime             = "30d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "37 0,6,12,18 * * *"
+    error_message = "a six-hourly period should fire four times a day"
+  }
+}
+
+# A period no cron can name would otherwise be silently rounded to whatever
+# the trigger happened to say.
+run "rejects_a_period_no_cron_can_express" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "7m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+run "rejects_a_period_that_isnt_whole_minutes" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "90s"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
 }

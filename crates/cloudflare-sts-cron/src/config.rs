@@ -2,9 +2,9 @@
 //! settings var.
 //!
 //! The settings are the Worker's own, not the broker's authz policy. The
-//! rotator never reads the policy namespace — it is a different Worker with a
-//! different token, and the only thing it shares with the broker is the
-//! Secrets Store secret it writes to.
+//! rotator never reads that policy — it is a different Worker with a different
+//! token. It shares exactly two things with the broker: the Secrets Store
+//! secret it writes, and the KV namespace it reads the mint ledger out of.
 //!
 //! # Not read leniently
 //!
@@ -18,25 +18,36 @@
 //! Terraform module creates this Worker only when `token_rotation.enabled`.
 
 use serde::{Deserialize, Serialize};
-use worker::{Env, Error, ObjectNamespace, SecretStore};
+use worker::{Env, SecretStore, kv::KvStore};
 
 /// The account the tokens live in.
 const ACCOUNT_KEY: &str = "CLOUDFLARE_STS_CRON_ACCOUNT_ID";
 
 /// The rotator's own Cloudflare token: "Account API Tokens Write" and
-/// "Secrets Store Write", plus whatever the broker's token holds, since a copy
-/// can't grant what its creator lacks.
+/// "Secrets Store Write".
 ///
 /// Deliberately not the broker's token. The point of this Worker is that the
 /// credential which may write Secrets Store is never the one read on a public
 /// request.
+///
+/// Note what it does *not* need: the broker's own permissions. The old design
+/// copied the broker's token, and a copy can't grant what its creator lacks,
+/// so the rotator had to hold everything the broker held. Rolling a token in
+/// place changes only its value — the policies come along untouched — so this
+/// token now needs nothing but the two groups above.
 const TOKEN_KEY: &str = "CLOUDFLARE_STS_CRON_CLOUDFLARE_TOKEN";
 
 /// The settings, as one JSON var.
 const ROTATION_KEY: &str = "CLOUDFLARE_STS_CRON_ROTATION";
 
-/// The Durable Object the state lives in.
-pub const STATE_BINDING: &str = "CLOUDFLARE_STS_CRON_STATE";
+/// The Workers KV namespace the broker records its mints in.
+///
+/// The same namespace the broker keeps its policy in, read here under the
+/// `child:` prefix. Nothing in this Worker writes to it. That is a discipline
+/// rather than a guarantee — Workers KV has no read-only binding — so the one
+/// module that touches it exposes no way to write, and this is the only place
+/// the binding is taken.
+const LEDGER_KEY: &str = "CLOUDFLARE_STS_CRON_LEDGER_KV";
 
 /// Where Cloudflare's API is, unless a `stand-ins` build says otherwise.
 const CLOUDFLARE_URL: &str = "https://api.cloudflare.com/client/v4";
@@ -49,35 +60,31 @@ const DAY: u64 = 24 * HOUR;
 /// The longest TTL the broker's policy will hand out, as its own `MAX_TTL`
 /// caps it.
 ///
-/// The rotator can't read the policy, and shouldn't have to: this is the
-/// ceiling for *any* policy the broker will load, so an overlap that outlives
-/// it outlives the longest-lived R2 credential the replaced token could be the
-/// parent of, whatever the profiles say. The Terraform module knows the actual
-/// profiles and checks the tighter bound at plan time.
+/// The rotator can't read that policy, and shouldn't have to: this is the
+/// ceiling for *any* policy the broker will load. It bounds how long a slot
+/// can take to drain after it stops being the active one, which is what makes
+/// it the term in the `lifetime` check below.
 const MAX_TTL: u64 = 24 * HOUR;
 
-/// Room for the calls a swap makes, and for a request already holding the
-/// replaced token when the handover was seen.
+/// Room for the calls a preparation makes, and for a request that was already
+/// in flight when the drain check read the ledger.
 pub const MARGIN_MS: u64 = 5 * MINUTE;
 
-/// The shortest overlap: longer than the longest credential the replaced token
-/// could father, with room for the turn that sees the handover.
-const MIN_OVERLAP: u64 = MAX_TTL + MARGIN_MS;
+/// A sanity floor on `every`. Nothing about correctness rests on it: the drain
+/// check refuses to prepare a slot that still has live children whatever this
+/// says, so a short `every` means "as often as draining allows", not "unsafe".
+/// Below a minute is a typo.
+const MIN_EVERY: u64 = MINUTE;
 
-/// The shortest and longest rotation periods.
-///
-/// The floor follows from the overlap: `overlap` must be at least
-/// [`MIN_OVERLAP`] and at most half of `every`, so `every` can't be under
-/// ~48h10m. 3d is the clean floor above that, and rolling a credential every
-/// deployment depends on more often than that churns more than it buys.
-const MIN_EVERY: u64 = 3 * DAY;
-const MAX_EVERY: u64 = 365 * DAY;
+/// The longest a slot may be given, and the longest it may be asked to last.
+const MAX_LIFETIME: u64 = 365 * DAY;
 
 /// A Cloudflare ID as the API writes them: 32 lowercase hex characters.
 ///
-/// One definition for store IDs and token IDs alike, so the check and the
-/// message it produces can't disagree about whether uppercase counts.
-fn is_id(value: &str) -> bool {
+/// One definition for store IDs, token IDs, and the slot ID read back out of
+/// the secret's comment, so the checks and the messages they produce can't
+/// disagree about whether uppercase counts.
+pub fn is_id(value: &str) -> bool {
     value.len() == 32 && value.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
@@ -85,6 +92,7 @@ fn is_id(value: &str) -> bool {
 pub struct Config {
     account_id: String,
     token: SecretStore,
+    ledger: KvStore,
     url: String,
     rotation: Rotation,
 }
@@ -109,6 +117,10 @@ impl Config {
             .secret_store(TOKEN_KEY)
             .map_err(|_| format!("{TOKEN_KEY} must be a Secrets Store binding"))?;
 
+        let ledger = env
+            .kv(LEDGER_KEY)
+            .map_err(|why| format!("{LEDGER_KEY} must be a Workers KV binding: {why}"))?;
+
         let raw = var(ROTATION_KEY)
             .filter(|raw| !raw.trim().is_empty())
             .ok_or_else(|| format!("{ROTATION_KEY} must be set"))?;
@@ -125,6 +137,7 @@ impl Config {
         Ok(Self {
             account_id,
             token,
+            ledger,
             url,
             rotation,
         })
@@ -142,6 +155,11 @@ impl Config {
         &self.url
     }
 
+    /// The KV namespace the broker's mints are recorded in.
+    pub fn ledger(&self) -> &KvStore {
+        &self.ledger
+    }
+
     /// The rotator's own Cloudflare token, read now.
     pub async fn token(&self) -> Result<String, String> {
         match self.token.get().await {
@@ -156,56 +174,93 @@ impl Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rotation {
-    /// How old the broker's token may get before it's replaced, as a duration
-    /// such as `30d`.
+    /// How long to leave the active slot alone before preparing the other one,
+    /// as a duration such as `30m`.
+    ///
+    /// A floor on the rotation period, not the period itself. A slot can only
+    /// be prepared once it has drained, which takes up to the broker's longest
+    /// TTL after it stops being active, so the period that actually happens is
+    /// `max(every, max_ttl)`. Setting this below the broker's `max_ttl` is a
+    /// way of saying "as often as draining allows" — the turn says so in its
+    /// log rather than treating it as a fault.
     #[serde(deserialize_with = "duration")]
     pub every: u64,
-    /// How long the replaced token stays alive after the broker's binding is
-    /// seen to hand over its replacement: long enough for the R2 credentials
-    /// it fathered to expire, since deleting it takes them with it.
+    /// How long a slot is given to live when it is prepared, as a duration
+    /// such as `7d`.
+    ///
+    /// Each slot is written once every two periods — preparations alternate —
+    /// so this has to outlast that gap with room to spare. The room is the
+    /// point: an expired token cannot be revived. `PUT` answers `Token not
+    /// found` for one, while `GET` still reports it as `expired`, so a slot
+    /// that lapses has to be replaced by hand. What this really buys is how
+    /// long the rotator may be *dead* before that happens.
+    ///
+    /// It is not the leak-healing knob. A leaked slot value dies when that
+    /// slot is next rolled, within two periods, however long this is.
     #[serde(deserialize_with = "duration")]
-    pub overlap: u64,
-    /// The broker's issuer URL. Only an identity: it's what the rotator's
-    /// token names carry, so two deployments in one account don't collect each
-    /// other's tokens.
-    pub issuer: String,
-    /// The secret the broker's binding reads, and the token in it to start
-    /// from.
+    pub lifetime: u64,
+    /// The secret the broker's binding reads, and which this writes over.
     pub target: Target,
+    /// The two tokens the rotator alternates between.
+    pub slots: Slots,
 }
 
 impl Rotation {
+    /// How long after a flip the next one may happen.
+    ///
+    /// A little less than `every`, and that slack is load-bearing. The cron is
+    /// generated from `every`, so turns arrive one period apart — and a turn
+    /// that arrived a few seconds early would find the flip not quite due,
+    /// skip, and wait a whole further period. The effective rate would halve,
+    /// for a jitter of seconds.
+    ///
+    /// Leaning early costs nothing: rotating sooner than asked is the
+    /// direction this design wants, and the drain check is what actually
+    /// stops a rotation being unsafe. Leaning late costs half the rate.
+    pub fn due_after(&self) -> u64 {
+        self.every - (self.every / 2).min(MARGIN_MS)
+    }
+
+    /// How much life a slot needs left on it to be sure of reaching its next
+    /// preparation.
+    ///
+    /// A slot is written at its own preparation and not again until the next
+    /// one, two periods later, and a preparation waits for the other slot to
+    /// drain first. Everything after `2 * every` is that wait, at the ceiling
+    /// the broker's policy can't exceed, plus room for the calls the
+    /// preparation itself makes.
+    ///
+    /// Used twice, which is why it is one function: `lifetime` has to exceed
+    /// it, and a slot whose remaining life drops below it is a slot that is no
+    /// longer being rotated and will eventually expire unrecoverably.
+    pub fn runway(&self) -> u64 {
+        2 * self.every + MAX_TTL + MARGIN_MS
+    }
+
     fn check(&self, at: &str) -> Result<(), String> {
         if self.every < MIN_EVERY {
             return Err(format!(
-                "{at}.every must be a duration of at least 3d, such as 30d"
+                "{at}.every must be a duration of at least 1m, such as 30m"
             ));
         }
-        if self.every > MAX_EVERY {
-            return Err(format!("{at}.every must be at most 365d"));
+        if self.lifetime > MAX_LIFETIME {
+            return Err(format!("{at}.lifetime must be at most 365d"));
         }
-        if self.overlap < MIN_OVERLAP {
+        let needed = self.runway();
+        if self.lifetime <= needed {
             return Err(format!(
-                "{at}.overlap must be a duration of at least 24h5m, longer than the longest \
-                 credential the replaced token can be the parent of, such as 25h"
+                "{at}.lifetime must outlast two rotation periods plus the longest credential the \
+                 broker can hand out: more than {} for this {at}.every, such as 7d",
+                describe(needed)
             ));
         }
-        if self.overlap > self.every / 2 {
-            return Err(format!("{at}.overlap must be at most half of {at}.every"));
-        }
-        if self.issuer.is_empty() {
-            return Err(format!("{at}.issuer must be the broker's URL"));
-        }
-        self.target.check(&format!("{at}.target"))
+        self.target.check(&format!("{at}.target"))?;
+        self.slots.check(&format!("{at}.slots"))
     }
 }
 
 /// The secret the broker's binding reads, said again because the rotator
 /// writes to it over the API: a Secrets Store binding can only be read.
-///
-/// There is no token ID here. Which token is the broker's is settled by its
-/// name — see [`rotate`](crate::rotate) — so a setting that named the wrong
-/// token can't exist to be mistyped.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -230,15 +285,61 @@ impl Target {
     }
 }
 
-/// The Durable Object the state lives in.
-pub fn state_namespace(env: &Env) -> Result<ObjectNamespace, Error> {
-    env.durable_object(STATE_BINDING)
+/// The two tokens the rotator alternates between, by ID.
+///
+/// Both are made by hand, once, and the rotator never creates or deletes
+/// either. It can't: a token may not grant "Account API Tokens Write" to a
+/// token it creates, so a rotator that made its own successors could never
+/// give them the permission to go on rotating. Rolling in place sidesteps
+/// that entirely — the policies are never restated, so nothing is being
+/// granted — which is why there are exactly two of these and why they are
+/// settings rather than something discovered.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slots {
+    pub a: String,
+    pub b: String,
+}
+
+impl Slots {
+    fn check(&self, at: &str) -> Result<(), String> {
+        for (which, id) in [("a", &self.a), ("b", &self.b)] {
+            if !is_id(id) {
+                return Err(format!("{at}.{which} must be 32 lowercase hex characters"));
+            }
+        }
+        // Two names for one token would read as a working rotation right up
+        // until the first preparation rolled the live credential.
+        if self.a == self.b {
+            return Err(format!("{at}.a and {at}.b must be different tokens"));
+        }
+        Ok(())
+    }
+}
+
+/// A duration in milliseconds, worded the way the settings take it, for a
+/// message that can be pasted back into the setting it is complaining about.
+fn describe(ms: u64) -> String {
+    let mut rest = ms;
+    let mut out = String::new();
+    for (unit, size) in [('d', DAY), ('h', HOUR), ('m', MINUTE), ('s', SECOND)] {
+        let count = rest / size;
+        if count > 0 {
+            out.push_str(&format!("{count}{unit}"));
+            rest -= count * size;
+        }
+    }
+    if out.is_empty() {
+        "0s".to_string()
+    } else {
+        out
+    }
 }
 
 fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let value = String::deserialize(deserializer)?;
     parse_duration(&value).ok_or_else(|| {
-        serde::de::Error::custom(format!("{value} must be a duration such as 30d or 25h"))
+        serde::de::Error::custom(format!("{value} must be a duration such as 30m or 7d"))
     })
 }
 
@@ -266,13 +367,15 @@ mod tests {
     use super::*;
 
     const STORE: &str = "0123456789abcdef0123456789abcdef";
+    const SLOT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SLOT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn rotation() -> serde_json::Value {
         serde_json::json!({
-            "every": "30d",
-            "overlap": "25h",
-            "issuer": "https://sts.example.com",
+            "every": "30m",
+            "lifetime": "7d",
             "target": { "store_id": STORE, "name": "cloudflare-token" },
+            "slots": { "a": SLOT_A, "b": SLOT_B },
         })
     }
 
@@ -285,9 +388,10 @@ mod tests {
     #[test]
     fn reads_the_settings_it_was_deployed_with() {
         let rotation: Rotation = serde_json::from_value(rotation()).expect("it reads");
-        assert_eq!(rotation.every, 30 * DAY);
-        assert_eq!(rotation.overlap, 25 * HOUR);
+        assert_eq!(rotation.every, 30 * MINUTE);
+        assert_eq!(rotation.lifetime, 7 * DAY);
         assert_eq!(rotation.target.name, "cloudflare-token");
+        assert_eq!(rotation.slots.a, SLOT_A);
         assert!(rotation.check("rotation").is_ok());
     }
 
@@ -316,20 +420,17 @@ mod tests {
         type Spoil = fn(&mut serde_json::Value);
         let cases: [(Spoil, &str); 8] = [
             (
-                |r| r["every"] = serde_json::json!("2d"),
-                "rotation.every must be a duration of at least 3d",
+                |r| r["every"] = serde_json::json!("30s"),
+                "rotation.every must be a duration of at least 1m",
             ),
             (
-                |r| r["every"] = serde_json::json!("400d"),
-                "rotation.every must be at most 365d",
+                |r| r["lifetime"] = serde_json::json!("400d"),
+                "rotation.lifetime must be at most 365d",
             ),
             (
-                |r| r["overlap"] = serde_json::json!("2h"),
-                "rotation.overlap must be a duration of at least 24h5m",
-            ),
-            (
-                |r| r["overlap"] = serde_json::json!("20d"),
-                "rotation.overlap must be at most half of rotation.every",
+                // Shorter than the drain it has to outlast.
+                |r| r["lifetime"] = serde_json::json!("2h"),
+                "rotation.lifetime must outlast two rotation periods",
             ),
             (
                 |r| r["target"]["store_id"] = serde_json::json!("nope"),
@@ -346,6 +447,10 @@ mod tests {
                 "rotation.target.name must be 1-255 of [A-Za-z0-9_.-]",
             ),
             (
+                |r| r["slots"]["b"] = serde_json::json!("nope"),
+                "rotation.slots.b must be 32 lowercase hex characters",
+            ),
+            (
                 |r| r["extra"] = serde_json::json!(1),
                 "unknown field `extra`",
             ),
@@ -358,13 +463,57 @@ mod tests {
         }
     }
 
-    /// The overlap has to outlive the longest credential the broker can hand
-    /// out, which its own policy caps at 24h. The rotator can't read that
-    /// policy, so the ceiling is what it checks against.
+    /// One token under two names would read as a working rotation right up
+    /// until the first preparation rolled the credential the broker is using.
     #[test]
-    fn keeps_the_overlap_longer_than_any_credential_the_broker_can_mint() {
-        assert!(MIN_OVERLAP > MAX_TTL);
-        // And `every` has to leave room for an overlap at its floor.
-        assert!(MIN_EVERY >= 2 * MIN_OVERLAP);
+    fn refuses_two_slots_that_are_one_token() {
+        let mut value = rotation();
+        value["slots"]["b"] = serde_json::json!(SLOT_A);
+        let err = check(&value).expect_err("it is refused");
+        assert!(err.contains("must be different tokens"), "{err}");
+    }
+
+    /// The failure this guards is unrecoverable by hand, so the message has to
+    /// name a duration that would work rather than only the one that didn't.
+    #[test]
+    fn says_what_lifetime_would_have_been_long_enough() {
+        let mut value = rotation();
+        value["lifetime"] = serde_json::json!("1d");
+        let err = check(&value).expect_err("it is refused");
+        // 2 * 30m + 24h + 5m.
+        assert!(err.contains("1d1h5m"), "{err}");
+    }
+
+    /// Held at compile time: these are relations between constants, so a
+    /// change that broke one should fail the build, not a test run.
+    #[test]
+    fn leaves_room_for_a_drain_at_the_floor() {
+        const { assert!(MAX_LIFETIME > 2 * MIN_EVERY + MAX_TTL + MARGIN_MS) };
+    }
+
+    /// The cron fires one `every` apart, so a turn that insisted on the full
+    /// period would skip whenever it arrived a moment early — and wait another
+    /// whole period, halving the rate.
+    #[test]
+    fn comes_due_a_little_before_the_cron_that_carries_it() {
+        let at = |every: &str, lifetime: &str| {
+            let mut value = rotation();
+            value["every"] = serde_json::json!(every);
+            value["lifetime"] = serde_json::json!(lifetime);
+            let r: Rotation = serde_json::from_value(value).expect("it reads");
+            r.due_after()
+        };
+        // Comfortably inside the period, so jitter can't cost a turn...
+        assert_eq!(at("30m", "7d"), 30 * MINUTE - MARGIN_MS);
+        assert_eq!(at("1h", "7d"), HOUR - MARGIN_MS);
+        // ...and never more than halfway, so two turns in quick succession
+        // still can't rotate twice.
+        assert_eq!(at("2m", "7d"), MINUTE);
+        assert_eq!(at("1m", "7d"), 30 * SECOND);
+        for every in ["1m", "2m", "30m", "1h", "12h"] {
+            let after = at(every, "30d");
+            assert!(after > 0, "{every}");
+            assert!(after >= parse_duration(every).unwrap() / 2, "{every}");
+        }
     }
 }

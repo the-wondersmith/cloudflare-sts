@@ -8,15 +8,15 @@ authors = ["iamralch"]
 crate-type = ["cdylib"]
 
 [dependencies]
-# No `http` or `axum`: this Worker has no `fetch` handler, and the only
-# requests it serves are the cron poking its own Durable Object.
+# No `http` or `axum`: this Worker has no `fetch` handler and serves no
+# requests at all. The cron is the only thing that reaches it.
 worker = "0.9"
 
 # The Cloudflare API: account tokens. Not `r2` — the rotator never mints
-# credentials, it only copies and deletes the tokens that father them.
+# credentials, it only rolls the two tokens that father them.
 cloudflare = { git = "https://github.com/cf-contrib/cloudflare-rs", rev = "8302809e0b8e07c97a9cacf90d6825a0ac96bbaa", features = ["accounts", "client"] }
 
-# The settings var, the Durable Object's state, and Secrets Store's answers.
+# The settings var, and Secrets Store's answers.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -39,7 +39,5 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 # Opt-in integration tests which require `wrangler dev` running locally.
 integration = []
 # For the integration tests, never a release: points the Worker at the tests'
-# stand-in for Cloudflare's API instead of Cloudflare, and gives it the one
-# `fetch` handler the tests use to clear its Durable Object. A release has no
-# `fetch` handler at all.
+# stand-in for Cloudflare's API instead of Cloudflare.
 stand-ins = []
