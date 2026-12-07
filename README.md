@@ -106,14 +106,28 @@ release onward write it, and a credential handed out by an older one is
 recorded nowhere — Cloudflare lists no R2 temporary credentials, so it cannot
 be found or backfilled.
 
-**You do not have to time anything.** The broker writes a `ledger:epoch` key
-and never moves it — on each recorded mint, and on its hourly cron, so even a
-deployment serving no requests gets one. The rotator refuses to roll any slot
-until that key is 24 hours and five minutes old: the broker's own ceiling on
-`max_ttl`, and so the longest an unrecorded credential can still be alive, plus
-room for a request that was still running on the previous version. Enabling
-rotation immediately after an upgrade is safe; the first rotation just waits,
-logging `rotation.ledger_warming` until it clears.
+**You do not have to time anything.** Enabling rotation creates the
+`ledger:epoch` key holding a placeholder; the broker turns that into a real
+timestamp and never moves it — on each recorded mint, and on its hourly cron,
+so even a deployment serving no requests gets one.
+
+The rotator then refuses to roll **or extend** any slot until that timestamp is
+24 hours and five minutes old: the broker's own ceiling on `max_ttl`, and so
+the longest an unrecorded credential can still be alive, plus room for a
+request that was still running on the previous version.
+
+Counted from your `apply`, the wait is that plus however long the broker takes
+to mark the key — the next exchange it serves, or its next hourly cron,
+whichever comes first. So budget about 25 hours, not 24. The first rotation
+just waits, logging `rotation.ledger_warming` until it clears.
+
+**Give the two slot tokens you create by hand an expiry well past that.** The
+rotator declines to *extend* during the warm-up as well as to roll, so nothing
+is pushing their expiry out yet, and a pair created with a day on the clock can
+run out before the first rotation ever happens — which nothing can undo. Use at
+least the `lifetime` you configure; the rotator manages their expiry from the
+first flip onward. It warns with `rotation.slot_running_out` long before it
+matters.
 
 > [!IMPORTANT]
 > **If you roll the broker back to a release older than the ledger, delete the

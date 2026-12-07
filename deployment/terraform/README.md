@@ -657,10 +657,19 @@ applies either way.
 > This is handled rather than left to you. The broker writes a `ledger:epoch`
 > key and never moves it — on each recorded mint, and on its hourly cron, so a
 > deployment serving no requests still gets one. The rotator refuses to roll
-> anything until that key is 24 hours and five minutes old: the broker's own
-> ceiling on `max_ttl`, plus room for a request still running on the previous
-> version when the key was written. The wait shows up as
+> **or extend** anything until that key is 24 hours and five minutes old: the
+> broker's own ceiling on `max_ttl`, plus room for a request still running on
+> the previous version when the key was written.
+>
+> Counted from the apply that enabled rotation, add however long the broker
+> takes to replace the placeholder this module plants — its next exchange or
+> its next hourly cron — so budget about 25 hours. The wait shows up as
 > `rotation.ledger_warming` and ends on its own.
+>
+> The `lifetime` bound below governs the expiry the rotator *sets*, not the one
+> the hand-made pair starts with, and nothing is extending them during the
+> warm-up. Create them with at least `lifetime` on the clock, or they can
+> expire before the first rotation — which cannot be undone.
 >
 > This assumes the module's own deployment, which puts one version on 100% of
 > traffic. A hand-made gradual rollout leaves the old version minting

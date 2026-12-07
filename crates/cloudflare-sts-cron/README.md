@@ -74,6 +74,14 @@ So: create both tokens, put one of their values into the broker's secret, and
 set that comment naming the slot whose value you used. The exact string the
 rotator expects is in the `rotation.failed` log line it emits until you do.
 
+**Give those two tokens at least `lifetime` on the clock.** They are the only
+pair nothing is managing yet: the rotator takes over their expiry at the first
+flip, and until then — through the roughly 25-hour ledger warm-up described
+below, during which it declines to extend as well as to roll — their expiry is
+whatever you set. A pair created with a day on it can expire before the first
+rotation ever runs, and an expired slot token cannot be revived. You will see
+`rotation.slot_running_out` for a long time before that happens.
+
 Then set `token_rotation` in the Terraform module; see
 `deployment/terraform/README.md`.
 
@@ -91,8 +99,8 @@ Then set `token_rotation` in the Terraform module; see
 > drained slot.
 >
 > So the broker writes one more key, `ledger:epoch`, and never moves it. The
-> rotator refuses to roll anything until that marker is 24 hours and five
-> minutes old: the broker's own ceiling on `max_ttl`, which bounds how long an
+> rotator refuses to roll **or extend** anything until that marker is 24 hours
+> and five minutes old: the broker's own ceiling on `max_ttl`, which bounds how long an
 > unrecorded credential can still be alive, plus room for a request that was
 > still running on the previous version when the marker was written. Until
 > then it logs `rotation.ledger_warming` with the time it clears.
