@@ -76,6 +76,11 @@ fn start() {
 /// previous handover. Neither closes it. Closing it needs mutual exclusion
 /// across instances, which on Workers means a Durable Object; see the
 /// limitations in the crate README for that trade.
+///
+/// What *does* close it, for most deployments, is the platform: a Cron
+/// Trigger invocation is capped at fifteen minutes of wall time, so a second
+/// turn cannot start while the first is still alive unless `every` is below
+/// that. At the 30m default two turns never overlap at all.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     match config::Config::load(&env) {

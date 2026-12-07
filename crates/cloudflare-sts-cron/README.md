@@ -275,8 +275,23 @@ settings that's days of notice.
   and on Workers that means a Durable Object — the thing whose removal lets
   this deploy in one apply instead of two, with no migration. Note that this
   is the *same* Durable Object the ledger-consistency limitation above points
-  at: the two aren't separate problems with separate fixes. That trade is the
-  open question in this design, not a settled one.
+  at: the two aren't separate problems with separate fixes.
+
+  **But the window is bounded by the platform, and at the default it is
+  shut.** Two turns can only overlap if one is still running when the next
+  fires, and a Cron Trigger invocation has a hard wall-time limit of fifteen
+  minutes — the runtime ends the turn there whatever it was doing. So at any
+  `every` of fifteen minutes or more, including the 30m default, a second turn
+  cannot start while the first is alive, and this race is unreachable rather
+  than merely narrow.
+
+  That leaves it live only for `every` of 1, 2, 3, 4, 5, 6, 10 or 12 minutes
+  — the divisors of an hour below fifteen — and only then if a turn hangs for
+  longer than the whole period, against an API it normally finishes with in
+  seconds. **If you set `every` below 15m, that is the trade you are making**,
+  and it is worth knowing that such a setting buys very little: the drain
+  check and the two-minute barrier already hold the real rotation rate well
+  above it.
 
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself
