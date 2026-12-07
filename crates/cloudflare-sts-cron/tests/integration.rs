@@ -1087,3 +1087,37 @@ async fn stops_when_the_active_slot_is_disabled_after_the_turn_has_started() {
         "and the secret should not have been written"
     );
 }
+
+/// The write is a PATCH that restates the secret's scopes next to its value,
+/// so the turn has to state the ones the secret has now rather than the ones
+/// it had when the turn started. An operator narrowing them mid-turn and
+/// having the rotation put the old ones back is an access restriction undone
+/// by the very turn that read the new ones.
+#[tokio::test]
+async fn doesnt_widen_secret_scopes_the_operator_narrowed_mid_turn() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        world.narrows_the_secret_scopes_before_the_roll = Some(vec!["workers_builds".into()]);
+    }
+    turn().await;
+
+    let world = world();
+    let patch = world
+        .calls("PATCH", "secrets")
+        .into_iter()
+        .next_back()
+        .expect("the secret write");
+    assert_eq!(
+        patch.body["scopes"],
+        serde_json::json!(["workers_builds"]),
+        "the write should carry the scopes the secret has now: {}",
+        patch.body
+    );
+    assert_eq!(
+        world.secrets_scopes(),
+        Some(vec!["workers_builds".to_string()]),
+        "and must not have widened them back"
+    );
+}

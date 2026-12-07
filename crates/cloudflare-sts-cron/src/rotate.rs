@@ -342,7 +342,13 @@ async fn prepare_and_flip(
         }
     }
 
-    let value = write_slot(api, rotation, secret, &standby, until).await?;
+    // `fresh`, not `secret`. The write is a PATCH that restates the secret's
+    // scopes alongside its value, so the same rule the slots get applies here:
+    // whatever it states stale is what an operator changing it in the meantime
+    // loses. Narrowing a secret's scopes and having the next rotation put the
+    // old ones back is an access restriction undone by a turn that had already
+    // read the new ones and set them aside.
+    let value = write_slot(api, rotation, &fresh, &standby, until).await?;
 
     // What the broker will actually get when it next reads the secret. Every
     // check before this was of a value nothing else had reason to touch yet;

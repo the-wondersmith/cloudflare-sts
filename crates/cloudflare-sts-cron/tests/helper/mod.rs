@@ -210,6 +210,10 @@ pub struct World {
     /// the secret: the broker's own credential going dead under an operator's
     /// hand, after the turn already checked it and found it fine.
     pub disables_the_active_slot_before_the_roll: bool,
+    /// Narrow the target secret's scopes the instant the turn takes its second
+    /// look at it: an operator restricting what the secret may be read by,
+    /// after the turn already took its copy of the metadata.
+    pub narrows_the_secret_scopes_before_the_roll: Option<Vec<String>>,
     /// How many times the secrets list has been read this turn. The turn reads
     /// it once at the start and once more just before it rolls.
     pub secret_lists: usize,
@@ -300,6 +304,11 @@ impl World {
     }
 
     /// What the secret's comment says is in it.
+    /// The scopes the target secret is left holding.
+    pub fn secrets_scopes(&self) -> Option<Vec<String>> {
+        self.secrets.values().next()?.scopes.clone()
+    }
+
     pub fn marked(&self) -> Option<String> {
         self.secrets.values().next()?.comment.clone()
     }
@@ -575,6 +584,12 @@ async fn cloudflare(
                 secret.comment = Some(marker(SLOT_B));
                 secret.modified = Some(at);
             }
+        }
+        if world.secret_lists == 2
+            && let Some(scopes) = world.narrows_the_secret_scopes_before_the_roll.clone()
+            && let Some(secret) = world.secrets.values_mut().next()
+        {
+            secret.scopes = Some(scopes);
         }
         if world.secret_lists == 2
             && world.disables_the_active_slot_before_the_roll
