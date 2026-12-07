@@ -85,8 +85,10 @@ and `defaults` variables, takes `policy` from its `cedar_policy`, and writes
 both to the KV namespace it binds. Under `wrangler dev`, they're the
 integration tests' `tests/config.toml` and `tests/policy.cedar`, which
 `tests/run.sh` puts in the local namespace. By hand:
-`wrangler kv key put config --path config.toml --namespace-id <id>`, then
-`policy` the same way.
+`wrangler kv key put --remote config --path config.toml --namespace-id <id>`, then
+`policy` the same way. `--remote` matters: Wrangler v4 made `--local` the
+default for `kv key` commands, so without it the write lands in local storage
+and the deployed broker never sees it.
 
 **A policy change takes effect within about two minutes**, not at once: an isolate holds
 the policy it read for 60 seconds, and KV's own edge cache can serve the previous

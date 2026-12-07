@@ -55,6 +55,17 @@ impl Api {
         &self.account_id
     }
 
+    /// The credential every call this turn is made with.
+    ///
+    /// Only for asking Cloudflare who it belongs to. The self-roll guard has
+    /// to ask about *this* value rather than re-reading the binding: a second
+    /// read can answer with a different token, and a guard that checked the
+    /// token the turn isn't using would clear a slot the turn is about to roll
+    /// out from under itself.
+    pub(crate) fn credential(&self) -> &str {
+        &self.token
+    }
+
     /// The API as the rotator's token.
     pub fn client(&self) -> HttpClient {
         self.client_as(&self.token)

@@ -289,6 +289,20 @@ impl Api {
         Ok(())
     }
 
+    /// Which token the rotator itself is authenticating as.
+    ///
+    /// Asks about the credential [`Api`] actually holds, which is the whole
+    /// point: the binding it came from can answer differently on a second
+    /// read, and the question that matters is what *this* turn's calls are
+    /// being made with.
+    ///
+    /// # Errors
+    ///
+    /// What Cloudflare said, or that it answered without an ID.
+    pub async fn me(&self) -> Result<String, String> {
+        self.whoami(self.credential()).await
+    }
+
     /// Proves a value authenticates, by asking Cloudflare as that value, and
     /// says which token it is.
     ///

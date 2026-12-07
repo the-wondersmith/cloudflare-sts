@@ -206,6 +206,10 @@ pub struct World {
     /// agree, and an edit to one of them alone is a freeze rather than a
     /// rotation.
     pub edits_both_slots_before_the_roll: Option<Value>,
+    /// Disable the *active* slot the instant the turn takes its second look at
+    /// the secret: the broker's own credential going dead under an operator's
+    /// hand, after the turn already checked it and found it fine.
+    pub disables_the_active_slot_before_the_roll: bool,
     /// How many times the secrets list has been read this turn. The turn reads
     /// it once at the start and once more just before it rolls.
     pub secret_lists: usize,
@@ -571,6 +575,12 @@ async fn cloudflare(
                 secret.comment = Some(marker(SLOT_B));
                 secret.modified = Some(at);
             }
+        }
+        if world.secret_lists == 2
+            && world.disables_the_active_slot_before_the_roll
+            && let Some(token) = world.tokens.get_mut(SLOT_A)
+        {
+            token.status = "disabled".into();
         }
         if world.secret_lists == 2
             && let Some(policies) = world.edits_both_slots_before_the_roll.clone()

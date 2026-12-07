@@ -1058,3 +1058,32 @@ async fn wont_roll_against_the_placeholder_terraform_creates_the_epoch_with() {
     );
     assert!(world.calls("PATCH", "secrets").is_empty());
 }
+
+/// `sides()` stops the turn when either slot is unusable, and the re-read
+/// before the roll has to repeat that rule rather than be a way past it.
+///
+/// The active slot going disabled is the broker's own credential dying under
+/// an operator's hand. Rotating around it — publishing the standby because the
+/// two still grant the same things — would be the turn deciding to finish
+/// something the operator is in the middle of.
+#[tokio::test]
+async fn stops_when_the_active_slot_is_disabled_after_the_turn_has_started() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        world.disables_the_active_slot_before_the_roll = true;
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "the standby should not have been rolled: {:?}",
+        world.writes_to(SLOT_B)
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "and the secret should not have been written"
+    );
+}

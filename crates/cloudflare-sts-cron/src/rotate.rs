@@ -139,7 +139,13 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
     // have to find the Worker's secret and replace it by hand. Terraform
     // can't catch this: Secrets Store names the token, and its ID is never in
     // Terraform's hands. Here it is one call.
-    let me = api.whoami(&config.token().await?).await?;
+    //
+    // Asked about the credential the turn is already holding, not about a
+    // fresh read of the binding. Two reads can disagree — the rotator's own
+    // token is a Secrets Store secret like any other, and something may be
+    // rotating it — and a guard that cleared the token the turn *isn't* using
+    // would let the turn roll the one it is.
+    let me = api.me().await?;
     if me == active.id || me == standby.id {
         return Err(format!(
             "slot {me} is the rotator's own token; rolling it would leave the rotator unable to \
@@ -318,11 +324,22 @@ async fn prepare_and_flip(
         // the same reasoning applies: wait for the operator to finish.
         return Ok(Outcome::Frozen { why });
     }
-    if !standby.is_usable() {
-        return Err(format!(
-            "slot {} stopped being usable while this turn was running, so it was not rolled",
-            standby.id
-        ));
+    // The same rule `sides()` applies, applied again to what was just read.
+    //
+    // Both slots, not just the one about to be rolled. A disabled *active*
+    // slot is the broker's credential going dead under an operator's hand, and
+    // `sides()` stops the turn for it rather than rotating around it — so a
+    // turn that re-reads and finds it disabled has to stop for the same
+    // reason. Checking only the standby here would make the re-read a way
+    // past the check instead of a repeat of it.
+    for slot in [&active, &standby] {
+        if !slot.is_usable() {
+            return Err(format!(
+                "slot {} became {:?} while this turn was running, so nothing was rolled; both \
+                 slots have to be replaced by hand",
+                slot.id, slot.status
+            ));
+        }
     }
 
     let value = write_slot(api, rotation, secret, &standby, until).await?;

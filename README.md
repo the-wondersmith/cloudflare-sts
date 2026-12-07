@@ -120,8 +120,13 @@ logging `rotation.ledger_warming` until it clears.
 > key before upgrading again.**
 >
 > ```sh
-> npx wrangler kv key delete --namespace-id <the ledger namespace> ledger:epoch
+> npx wrangler kv key delete --remote --namespace-id <the ledger namespace> ledger:epoch
 > ```
+>
+> `--remote` is not optional. Wrangler v4 made `--local` the default for every
+> `kv key` command, so without it this deletes a key in local storage, reports
+> success, and leaves production exactly as it was — which here means the
+> rotator still believes records it never kept.
 >
 > `ledger:epoch` says "records have been complete since this time", and a
 > broker that predates the ledger records nothing while leaving the key where
