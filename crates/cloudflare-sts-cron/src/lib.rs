@@ -62,10 +62,20 @@ fn start() {
 
 /// One turn of the rotation.
 ///
-/// Nothing is kept between turns, so there is no state to take a lock on and
-/// no harm in two of these overlapping: each reads where things stand and
-/// acts, and the only destructive call either could make is guarded by a
-/// ledger check that the other's write would have changed the answer to.
+/// Nothing is kept between turns, so there is no state to take a lock on.
+/// That is not the same as two turns being safe to overlap, and this used to
+/// say it was. The ledger check doesn't make it so: the other turn never
+/// writes the ledger — the *broker* does, after a flip publishes a slot to it
+/// — so a turn that reads the ledger clear may be reading a window the other
+/// turn has already opened and no write has yet landed in, let alone become
+/// visible in. The roll is what's destructive, and it can still take
+/// credentials minted from a slot the other turn just published.
+///
+/// What narrows it: the marker is re-read immediately before anything is
+/// destroyed, and no flip happens within [`config::Rotation::barrier`] of the
+/// previous handover. Neither closes it. Closing it needs mutual exclusion
+/// across instances, which on Workers means a Durable Object; see the
+/// limitations in the crate README for that trade.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     match config::Config::load(&env) {
