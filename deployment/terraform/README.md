@@ -638,10 +638,16 @@ applies either way.
 > drained slot.
 >
 > This is handled rather than left to you. The broker writes a `ledger:epoch`
-> key the first time it records a mint and never moves it; the rotator refuses
-> to roll anything until that key is 24 hours old, which is the broker's own
-> ceiling on `max_ttl` and so the longest an unrecorded credential can still be
-> alive. The wait shows up as `rotation.ledger_warming` and ends on its own.
+> key and never moves it — on each recorded mint, and on its hourly cron, so a
+> deployment serving no requests still gets one. The rotator refuses to roll
+> anything until that key is 24 hours and five minutes old: the broker's own
+> ceiling on `max_ttl`, plus room for a request still running on the previous
+> version when the key was written. The wait shows up as
+> `rotation.ledger_warming` and ends on its own.
+>
+> This assumes the module's own deployment, which puts one version on 100% of
+> traffic. A hand-made gradual rollout leaves the old version minting
+> unrecorded for as long as it lasts; finish one before enabling rotation.
 >
 > You can still skip it the old way — give the rotation two tokens the
 > upgraded broker has used and the old one never did — but you no longer have

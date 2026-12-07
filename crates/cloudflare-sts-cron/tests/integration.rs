@@ -730,6 +730,30 @@ async fn wont_roll_against_a_ledger_younger_than_a_credential() {
     assert!(world.calls("PATCH", "secrets").is_empty());
 }
 
+/// The epoch says when *this* build started recording, not when the one before
+/// it stopped. A request already in flight when the new version took over goes
+/// on running the old code, and anything it mints is unrecorded — landing
+/// after the epoch, so outliving `epoch + max_ttl`.
+///
+/// An epoch exactly a day old is therefore still too young to roll against.
+#[tokio::test]
+async fn wont_roll_the_instant_a_days_worth_of_credentials_could_have_expired() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed(&[], Some(now() - 24 * HOUR)).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "a request still running on the previous build could have minted after \
+         this epoch was written, so a day alone isn't enough"
+    );
+}
+
 /// And once it does reach back that far, the same scenario rotates.
 ///
 /// Without this the test above would pass just as well against a rotator that

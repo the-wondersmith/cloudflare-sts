@@ -90,16 +90,28 @@ Then set `token_rotation` in the Terraform module; see
 > unenumerable. An empty listing from such a broker looks exactly like a
 > drained slot.
 >
-> So the broker writes one more key, `ledger:epoch`, the first time it records
-> a mint, and never moves it. The rotator refuses to roll anything until that
-> marker is 24 hours old — the broker's own ceiling on `max_ttl`, so the
-> longest an unrecorded credential can still be alive. Until then it logs
-> `rotation.ledger_warming` with the time it clears.
+> So the broker writes one more key, `ledger:epoch`, and never moves it. The
+> rotator refuses to roll anything until that marker is 24 hours and five
+> minutes old: the broker's own ceiling on `max_ttl`, which bounds how long an
+> unrecorded credential can still be alive, plus room for a request that was
+> still running on the previous version when the marker was written. Until
+> then it logs `rotation.ledger_warming` with the time it clears.
 >
-> If the broker has recorded nothing at all, there is no marker and the
-> rotator logs `rotation.ledger_unstarted` instead. That clears as soon as the
-> broker serves one request that mints — and if it doesn't, the broker is an
-> older build that keeps no ledger, which is worth knowing.
+> The marker is written both when a mint is recorded and on the broker's
+> hourly cron, so a deployment that serves no requests at all still gets one.
+> That matters more than it sounds: the rotator will not *extend* a slot
+> either while it is waiting, so a broker that never wrote a marker would have
+> both slots run down to their expiry.
+>
+> If there is no marker, the rotator logs `rotation.ledger_unstarted`. On a
+> current build that clears within the hour. If it persists, the broker is an
+> older build that keeps no ledger — which is worth knowing.
+>
+> **One case this does not cover:** a hand-made *gradual* deployment, with two
+> versions serving side by side. The old one goes on minting unrecorded for as
+> long as the rollout lasts, which can outlast the five minutes. The Terraform
+> module puts a single version on 100% of traffic, so this only arises if you
+> roll out by hand — finish the rollout before enabling rotation.
 
 ## What decides when it acts
 

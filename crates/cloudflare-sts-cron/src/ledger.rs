@@ -55,12 +55,35 @@ const KIND: &str = "child";
 /// a test for the same reason the `child:` format is.
 const EPOCH: &str = "ledger:epoch";
 
-/// How far back an empty listing can be believed, once the epoch is that old.
+/// The broker's own ceiling on `max_ttl`, which it has refused to exceed since
+/// before the ledger existed. Nothing an older build minted can outlive the
+/// moment it was minted by more than this.
+const CEILING: u64 = 24 * 60 * 60;
+
+/// How long after the epoch a request begun on a *previous* version of the
+/// broker might still be minting.
 ///
-/// The broker refuses any `max_ttl` above 24h, and has since before the ledger
-/// existed, so nothing an older broker minted can outlive its epoch by more
-/// than this.
-const SETTLED: u64 = 24 * 60 * 60;
+/// The epoch says when this build started recording. It does not say when the
+/// build before it stopped, and those two are not the same instant: a request
+/// already in flight when the new version takes over goes on running on the
+/// old code, and anything it mints is unrecorded. Such a mint lands after the
+/// epoch, so it outlives `epoch + CEILING`, and a roll at exactly that moment
+/// would kill it.
+///
+/// The Terraform module puts one version on 100% of traffic rather than
+/// rolling out gradually, so what has to be outlasted is a single request, not
+/// a deployment window. Five minutes is far longer than the handful of API
+/// calls an exchange makes, and matches the slack the broker already leaves on
+/// each ledger key.
+///
+/// A hand-made *gradual* deployment is the case this does not cover: two
+/// versions can then serve side by side for as long as the rollout is
+/// configured to take, and the old one goes on minting unrecorded the whole
+/// time. Finish such a rollout before enabling rotation.
+const OVERLAP: u64 = 5 * 60;
+
+/// How far back an empty listing can be believed, once the epoch is that old.
+const SETTLED: u64 = CEILING + OVERLAP;
 
 /// Whether the ledger's records reach far enough back to be trusted.
 #[derive(Debug, Eq, PartialEq)]
@@ -302,12 +325,15 @@ mod tests {
         assert!(!EPOCH.starts_with(&format!("{KIND}:")));
     }
 
-    /// The wait is the broker's own ceiling on `max_ttl`, which is what bounds
-    /// how long an unrecorded credential from an older build can still be
-    /// alive. Shortening it would let a roll land inside that window.
+    /// The wait is the broker's own ceiling on `max_ttl`, which bounds how long
+    /// an unrecorded credential from an older build can still be alive, plus
+    /// room for a request that was already running on that older build when
+    /// the epoch was written. Shortening either would let a roll land inside
+    /// the window it exists to clear.
     #[test]
     fn waits_out_the_longest_credential_an_old_broker_could_have_minted() {
-        const { assert!(SETTLED == 24 * 60 * 60) };
+        const { assert!(CEILING == 24 * 60 * 60) };
+        const { assert!(SETTLED > CEILING) };
     }
 
     /// The format is written out again in the broker, so this pins the exact

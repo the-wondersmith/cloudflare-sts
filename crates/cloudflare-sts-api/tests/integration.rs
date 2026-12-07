@@ -74,6 +74,35 @@ fn ledger_keys() -> Vec<String> {
         .collect()
 }
 
+/// Removes a key, so a test can start from its genuine absence.
+///
+/// `start()` resets the stand-in's world but not the KV namespace, which every
+/// test in the run shares. Without this, a test asserting that something
+/// *writes* a key can pass on a key an earlier test left behind — which is
+/// exactly how a regression in who writes the epoch would go unnoticed.
+fn kv_delete(key: &str) {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "delete",
+            key,
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    assert!(
+        out.status.success(),
+        "wrangler kv key delete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// One key's value, or `None` if it isn't there.
 fn kv_text(key: &str) -> Option<String> {
     let out = std::process::Command::new("wrangler")
@@ -118,6 +147,16 @@ mod token_exchange_for_jobs {
     #[tokio::test]
     async fn marks_the_epoch_without_ever_minting_an_r2_credential() {
         let _t = start().await;
+        // Tests share one KV namespace and `start()` doesn't touch it, so an
+        // R2 test earlier in the run may already have written the epoch. That
+        // would let this pass against a broker that only marks it on the
+        // bucket path — the precise regression it exists to catch.
+        kv_delete("ledger:epoch");
+        assert!(
+            kv_text("ledger:epoch").is_none(),
+            "this test has to start from a genuinely absent epoch"
+        );
+
         let res = job_token(
             &sign(github_claims(json!({}))),
             &[("scope", "workers-deploy")],

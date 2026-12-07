@@ -97,11 +97,13 @@ recorded nowhere — Cloudflare lists no R2 temporary credentials, so it cannot
 be found or backfilled.
 
 **You do not have to time anything.** The broker writes a `ledger:epoch` key
-the first time it records a mint and never moves it, and the rotator refuses to
-roll any slot until that key is 24 hours old — the broker's own ceiling on
-`max_ttl`, and so the longest an unrecorded credential can still be alive.
-Enabling rotation immediately after an upgrade is safe; the first rotation just
-waits, logging `rotation.ledger_warming` until it clears.
+and never moves it — on each recorded mint, and on its hourly cron, so even a
+deployment serving no requests gets one. The rotator refuses to roll any slot
+until that key is 24 hours and five minutes old: the broker's own ceiling on
+`max_ttl`, and so the longest an unrecorded credential can still be alive, plus
+room for a request that was still running on the previous version. Enabling
+rotation immediately after an upgrade is safe; the first rotation just waits,
+logging `rotation.ledger_warming` until it clears.
 
 Whether or not you use rotation: the broker from this release writes one KV key
 per R2 mint, and **a failed write fails the request**. On the Workers Free plan
