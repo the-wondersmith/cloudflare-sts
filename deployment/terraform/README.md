@@ -666,3 +666,63 @@ and what it can't do.
   both URL modes and the `hostname` and `zone_id` checks, local artifacts,
   checksums, and the policy built from its variables: what it fills in, what it
   leaves out, and its size.
+
+## Tests
+
+```sh
+cd deployment/terraform
+tofu init && tofu test      # 41 passed
+```
+
+Everything is `command = plan` against mocked providers, so no Cloudflare
+credentials are involved and nothing is created.
+
+### A test that only passes under OpenTofu
+
+`tofu test` passes all 41. `terraform test` fails exactly one —
+`rotator_is_its_own_worker_with_its_own_token` — and it is worth knowing why,
+because the failure says nothing about the module.
+
+That run has four assertions. The one that fails checks the rotator's ledger
+binding points at the *same* KV namespace the broker uses:
+
+```hcl
+condition = anytrue([
+  for b in cloudflare_worker_version.rotator[0].bindings :
+  b.name == "CLOUDFLARE_STS_CRON_LEDGER_KV" && b.type == "kv_namespace" &&
+  b.namespace_id == cloudflare_workers_kv_namespace.policy.id
+])
+```
+
+Terraform (checked on 1.9.8 and 1.17.3) refuses it:
+
+```
+Error: Unknown condition value
+  │ cloudflare_worker_version.rotator[0].bindings is list of object with 4 elements
+  │ cloudflare_workers_kv_namespace.policy.id is a string
+
+Condition expression could not be evaluated at this time. This means you have
+executed a `run` block with `command = plan` and one of the values your
+condition depended on is not known until after the plan has been applied.
+```
+
+Which is correct, and the honest reading is that OpenTofu is the lenient one
+here rather than Terraform being wrong. The namespace does not exist yet at
+plan time, so its `id` is unknown; the binding's `namespace_id` is therefore
+unknown too, and `anytrue` over a list whose only candidate element is unknown
+is itself unknown. Terraform treats an unknown condition as un-evaluable and
+fails the run. OpenTofu 1.13.11 lets it through.
+
+**So: run the suite with `tofu`.** Under `terraform` expect `24 passed, 1
+failed, 16 skipped` — the 16 skips are the runs after the failure, not
+separate problems.
+
+What it would take to fix rather than document: give the KV namespace a known
+`id` at plan time with an `override_resource` block, so the comparison has two
+known operands. That is a change to the test, not to the module, and it has
+not been made — the assertion is pulling its weight under OpenTofu, which is
+what CI runs.
+
+The module itself declares a floor of Terraform/OpenTofu >= 1.9 and is not
+affected: this is a test-harness difference, reachable only by `terraform
+test`, never by `terraform plan` or `apply`.

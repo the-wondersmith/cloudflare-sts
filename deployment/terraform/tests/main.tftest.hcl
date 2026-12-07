@@ -610,6 +610,10 @@ run "no_rotator_without_token_rotation" {
   }
 }
 
+# NOTE: this run passes under OpenTofu and fails under Terraform, on the
+# ledger assertion below. It is a difference between the two test harnesses,
+# not a fault in the module — see "A test that only passes under OpenTofu" in
+# the README.
 run "rotator_is_its_own_worker_with_its_own_token" {
   command = plan
 
