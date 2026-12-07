@@ -364,9 +364,21 @@ pub async fn start() {
 /// binding, so it is the one thing a test can't set up through the stand-in
 /// for Cloudflare's API.
 pub async fn ledger(keys: &[String]) {
+    // A settled epoch, so a scenario that isn't about the warm-up doesn't have
+    // to say so. Older than the day the rotator waits out before it believes
+    // an empty listing.
+    seed(keys, Some(now() - 25 * HOUR)).await;
+}
+
+/// The ledger, with the epoch said explicitly.
+///
+/// `None` is the state of a broker that has never recorded a mint — either it
+/// has served nothing since the upgrade, or it is an older build that doesn't
+/// keep a ledger at all.
+pub async fn seed(keys: &[String], epoch: Option<i64>) {
     let response = reqwest::Client::new()
         .post(ROTATOR)
-        .json(&keys)
+        .json(&serde_json::json!({ "keys": keys, "epoch": epoch }))
         .send()
         .await
         .expect("the rotator answers");

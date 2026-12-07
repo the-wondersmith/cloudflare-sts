@@ -49,6 +49,91 @@ use worker::kv::KvStore;
 /// What every ledger key starts with, before the slot's token ID.
 const KIND: &str = "child";
 
+/// The key the broker writes once, saying when it started keeping the ledger.
+///
+/// Must match `ledger::EPOCH` in the broker, which is pinned on both sides by
+/// a test for the same reason the `child:` format is.
+const EPOCH: &str = "ledger:epoch";
+
+/// How far back an empty listing can be believed, once the epoch is that old.
+///
+/// The broker refuses any `max_ttl` above 24h, and has since before the ledger
+/// existed, so nothing an older broker minted can outlive its epoch by more
+/// than this.
+const SETTLED: u64 = 24 * 60 * 60;
+
+/// Whether the ledger's records reach far enough back to be trusted.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reach {
+    /// Everything that could still be live is recorded. An empty listing for a
+    /// slot means the slot is genuinely clear.
+    Complete,
+    /// The broker began keeping the ledger too recently for that. `until` is
+    /// when it will be complete.
+    Warming { until: u64 },
+    /// No epoch at all: nothing has ever been recorded here, so an empty
+    /// listing says nothing whatever.
+    Unknown,
+}
+
+impl std::fmt::Display for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Complete => write!(f, "complete"),
+            Self::Warming { until } => write!(f, "incomplete until {until}"),
+            Self::Unknown => write!(f, "never started"),
+        }
+    }
+}
+
+/// Whether an empty listing can be believed yet, as of `now`.
+///
+/// # Why a drain check isn't enough on its own
+///
+/// [`drain`] answers "is anything recorded still alive for this slot", and the
+/// roll depends on reading *no* for that as "nothing is alive". Those differ
+/// whenever a credential was minted without being recorded — which is every
+/// credential a broker made before this feature existed. They are not in the
+/// namespace, Cloudflare lists no R2 temporary credentials, and so they cannot
+/// be found or put there. Rolling the slot still kills them.
+///
+/// The broker writes [`EPOCH`] the first time it records anything, and never
+/// moves it. Everything minted after that moment is in the ledger; everything
+/// before it is gone within the broker's own 24h ceiling on `max_ttl`. So once
+/// the epoch is [`SETTLED`] old, an empty listing means what the roll needs it
+/// to mean, and before that it does not.
+///
+/// A missing epoch is [`Reach::Unknown`] rather than an error: it is the exact
+/// state of a deployment that upgraded and switched rotation on before the
+/// broker had served a single request, which is a thing to wait out, not a
+/// fault.
+///
+/// # Errors
+///
+/// That Workers KV refused the read. Nothing is concluded from a question that
+/// wasn't answered.
+pub async fn reach(kv: &KvStore, now: u64) -> Result<Reach, String> {
+    let epoch = kv
+        .get(EPOCH)
+        .text()
+        .await
+        .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
+    let Some(epoch) = epoch else {
+        return Ok(Reach::Unknown);
+    };
+    // An epoch that doesn't parse is the same situation as one that is absent:
+    // there is no moment to measure from, so nothing can be concluded.
+    let Ok(epoch) = epoch.trim().parse::<u64>() else {
+        return Ok(Reach::Unknown);
+    };
+    let until = epoch.saturating_add(SETTLED);
+    Ok(if now >= until {
+        Reach::Complete
+    } else {
+        Reach::Warming { until }
+    })
+}
+
 /// The width expiry is zero-padded to. Ten digits holds every Unix second
 /// until November 2286, and a fixed width is what makes lexicographic order
 /// and chronological order the same thing.
@@ -204,6 +289,25 @@ mod tests {
 
     fn key(expires: u64, mint: &str) -> String {
         format!("{}{expires:0WIDTH$}:{mint}", prefix(SLOT))
+    }
+
+    /// The broker writes this name and this crate reads it, and the two share
+    /// no code — both are `cdylib` Workers. So the literal is pinned here and
+    /// in the broker's `keeps_the_epoch_where_a_drain_listing_wont_trip_over_it`.
+    /// Drift would make every deployment look like one that never started
+    /// recording, and rotation would never begin.
+    #[test]
+    fn reads_the_epoch_key_the_broker_has_to_write() {
+        assert_eq!(EPOCH, "ledger:epoch");
+        assert!(!EPOCH.starts_with(&format!("{KIND}:")));
+    }
+
+    /// The wait is the broker's own ceiling on `max_ttl`, which is what bounds
+    /// how long an unrecorded credential from an older build can still be
+    /// alive. Shortening it would let a roll land inside that window.
+    #[test]
+    fn waits_out_the_longest_credential_an_old_broker_could_have_minted() {
+        const { assert!(SETTLED == 24 * 60 * 60) };
     }
 
     /// The format is written out again in the broker, so this pins the exact

@@ -102,24 +102,50 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 /// Every `child:` key is cleared, then the posted ones are written, so a
 /// scenario starts from a ledger it described in full rather than from
 /// whatever the last one left.
+/// What a test posts to describe the ledger it wants.
+///
+/// `epoch` is separate from the keys because its absence is a state worth
+/// testing in its own right: a broker that has never recorded a mint. Sending
+/// `null` leaves the epoch key unwritten rather than writing an empty one.
+#[cfg(feature = "stand-ins")]
+#[derive(serde::Deserialize)]
+struct Seed {
+    keys: Vec<String>,
+    epoch: Option<i64>,
+}
+
 #[cfg(feature = "stand-ins")]
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let keys: Vec<String> = match req.json().await {
-        Ok(keys) => keys,
-        Err(why) => return Response::error(format!("the keys can't be read: {why}"), 400),
+    let seed: Seed = match req.json().await {
+        Ok(seed) => seed,
+        Err(why) => return Response::error(format!("the seed can't be read: {why}"), 400),
     };
-    match seed_ledger(&env, &keys).await {
-        Ok(()) => Response::ok(format!("{} keys", keys.len())),
+    match seed_ledger(&env, &seed).await {
+        Ok(()) => Response::ok(format!("{} keys", seed.keys.len())),
         Err(why) => Response::error(why, 500),
     }
 }
 
 #[cfg(feature = "stand-ins")]
-async fn seed_ledger(env: &Env, keys: &[String]) -> std::result::Result<(), String> {
+async fn seed_ledger(env: &Env, seed: &Seed) -> std::result::Result<(), String> {
     let kv = env
         .kv("CLOUDFLARE_STS_CRON_LEDGER_KV")
         .map_err(|why| format!("no ledger binding: {why}"))?;
+
+    // The epoch is cleared first and rewritten only if the scenario asked for
+    // one, so a test of the never-started case can't inherit the last test's.
+    kv.delete("ledger:epoch")
+        .await
+        .map_err(|why| format!("the epoch can't be cleared: {why}"))?;
+    if let Some(epoch) = seed.epoch {
+        kv.put("ledger:epoch", epoch.to_string())
+            .map_err(|why| format!("the epoch can't be written: {why}"))?
+            .execute()
+            .await
+            .map_err(|why| format!("the epoch can't be written: {why}"))?;
+    }
+
     let mut cursor: Option<String> = None;
 
     // Cleared a page at a time, following the cursor. A single `list` caps out
@@ -149,7 +175,7 @@ async fn seed_ledger(env: &Env, keys: &[String]) -> std::result::Result<(), Stri
         }
     }
 
-    for key in keys {
+    for key in &seed.keys {
         // No expiry: the tests say when a credential dies with the timestamp
         // in the key, and letting KV expire these too would make a scenario
         // depend on the hour it ran at. Expiry is the rotator's to read, not

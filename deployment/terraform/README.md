@@ -628,20 +628,24 @@ setting. It records its mints into the namespace it already has, whether or not
 a rotator is reading them — which is why the Free-plan write limit above
 applies either way.
 
-> [!IMPORTANT]
-> **Wait out your longest `max_ttl` between the two applies.**
+> [!NOTE]
+> **The first rotation after an upgrade waits a day, by itself.**
 >
 > The ledger only knows about mints made by a broker that writes it. If either
 > slot was used by the *previous* version, the credentials it handed out are
 > not in the namespace, and nothing can put them there — they are
-> unenumerable. A rotator switched on straight after the upgrade can read an
-> empty ledger, conclude the slot has drained, and roll it while those
-> credentials are still live.
+> unenumerable. An empty ledger from such a broker is indistinguishable from a
+> drained slot.
 >
-> So between the two applies, let the old version's invocations finish and
-> then wait out the longest `max_ttl` in your policy. Alternatively, give the
-> rotation two tokens that the upgraded broker has used and the old one never
-> did, in which case there is nothing unrecorded to kill.
+> This is handled rather than left to you. The broker writes a `ledger:epoch`
+> key the first time it records a mint and never moves it; the rotator refuses
+> to roll anything until that key is 24 hours old, which is the broker's own
+> ceiling on `max_ttl` and so the longest an unrecorded credential can still be
+> alive. The wait shows up as `rotation.ledger_warming` and ends on its own.
+>
+> You can still skip it the old way — give the rotation two tokens the
+> upgraded broker has used and the old one never did — but you no longer have
+> to time anything.
 
 See the [rotator's README](../../crates/cloudflare-sts-cron) for what it logs
 and what it can't do.

@@ -81,13 +81,25 @@ Then set `token_rotation` in the Terraform module; see
 > while they differ, which is what makes editing them safe — but it also means
 > a pair that never matches never rotates.
 
-> [!IMPORTANT]
-> **If either slot was in use before the broker started writing the ledger,
-> wait out your longest `max_ttl` before switching rotation on.** Credentials
-> minted by a broker that didn't record them aren't in the namespace and can't
-> be put there — they're unenumerable. The rotator would read an empty ledger,
-> call the slot drained, and roll it while they're still live. Either wait, or
-> give it two tokens the old version never used.
+> [!NOTE]
+> **On a deployment upgraded from a broker that kept no ledger, the first
+> rotation waits a day. That is deliberate and you need do nothing.**
+>
+> Credentials minted before the ledger existed aren't in the namespace and
+> can't be put there — Cloudflare lists no R2 temporary credentials, so they're
+> unenumerable. An empty listing from such a broker looks exactly like a
+> drained slot.
+>
+> So the broker writes one more key, `ledger:epoch`, the first time it records
+> a mint, and never moves it. The rotator refuses to roll anything until that
+> marker is 24 hours old — the broker's own ceiling on `max_ttl`, so the
+> longest an unrecorded credential can still be alive. Until then it logs
+> `rotation.ledger_warming` with the time it clears.
+>
+> If the broker has recorded nothing at all, there is no marker and the
+> rotator logs `rotation.ledger_unstarted` instead. That clears as soon as the
+> broker serves one request that mints — and if it doesn't, the broker is an
+> older build that keeps no ledger, which is worth knowing.
 
 ## What decides when it acts
 
@@ -220,6 +232,8 @@ One line per turn, as JSON.
 | `rotation.frozen` | The two slots don't grant the same things. Nothing was touched. Clears itself. |
 | `rotation.superseded` | Another turn flipped while this one was deciding, so it left the slot alone. Normal when two turns overlap. |
 | `rotation.handover_undated` | The store didn't say when the secret was last written, so the barrier is measured from the slot token instead, which runs early. |
+| `rotation.ledger_warming` | The ledger doesn't yet reach back past the longest credential an unrecorded mint could have made. Nothing is rolled. Normal for a day after an upgrade, and it says when it clears. |
+| `rotation.ledger_unstarted` | The broker has never recorded a mint, so an empty ledger says nothing. Either it has served no request yet, or it's a build that keeps no ledger. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
 | `rotation.failed` | The turn stopped. Nothing was touched. |

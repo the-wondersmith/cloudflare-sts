@@ -60,7 +60,7 @@ use worker::Date;
 use crate::{
     cloudflare::Api,
     config::{Config, Rotation},
-    ledger::{self, Drain},
+    ledger::{self, Drain, Reach},
     secrets::Stored,
     tokens::Slot,
 };
@@ -81,6 +81,9 @@ pub enum Outcome {
     /// about to roll is the one the broker has just been given. Nothing was
     /// touched.
     Superseded { standby: String, active: String },
+    /// The ledger does not yet reach back far enough for an empty listing to
+    /// mean a slot is clear, so nothing may be rolled. Nothing was touched.
+    Settling { reach: Reach },
 }
 
 impl std::fmt::Display for Outcome {
@@ -100,6 +103,7 @@ impl std::fmt::Display for Outcome {
                 f,
                 "another turn made {active} active while this one was preparing {standby}"
             ),
+            Self::Settling { reach } => write!(f, "the mint ledger is {reach}"),
         }
     }
 }
@@ -199,7 +203,21 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
         });
     }
 
-    let state = ledger::drain(config.ledger(), &standby.id, now.timestamp().max(0) as u64).await?;
+    let seconds = now.timestamp().max(0) as u64;
+
+    // Before anything is read about *this* slot: does an empty listing mean
+    // anything at all yet? The drain check below infers "nothing outstanding"
+    // from "nothing recorded", and that inference is only sound once the
+    // ledger reaches back past the longest credential an unrecorded mint could
+    // have produced. On a deployment upgraded from a broker that kept no
+    // ledger, it does not, and rolling here would kill credentials that are
+    // live and unenumerable.
+    let reach = ledger::reach(config.ledger(), seconds).await?;
+    if reach != Reach::Complete {
+        return Ok(Outcome::Settling { reach });
+    }
+
+    let state = ledger::drain(config.ledger(), &standby.id, seconds).await?;
     if !state.is_clear() {
         // Expected, not a fault. `every` is a floor on the rotation period,
         // and the period that actually happens is however long the broker's
@@ -462,5 +480,17 @@ pub fn report(outcome: &Outcome) {
         Outcome::Superseded { standby, active } => {
             info!(event = "rotation.superseded", slot = %standby, active = %active);
         }
+        Outcome::Settling { reach } => match reach {
+            // Expected, once, on a deployment that has just switched the
+            // ledger on. It clears itself when the epoch is a day old.
+            Reach::Warming { until } => {
+                info!(event = "rotation.ledger_warming", until = until);
+            }
+            // The broker has never recorded a mint. Either it has served no
+            // request since the upgrade, or it is an older build that doesn't
+            // write the ledger at all — and the second of those will never
+            // clear on its own.
+            other => warn!(event = "rotation.ledger_unstarted", reach = %other),
+        },
     }
 }

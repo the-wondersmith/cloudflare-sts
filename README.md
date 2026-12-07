@@ -90,32 +90,23 @@ If a stored secret is acceptable to you, it's less to run.
 
 ## Upgrading to a release with the mint ledger
 
-> [!IMPORTANT]
-> **Before you enable `token_rotation` on a deployment that was already
-> running, wait out your longest `max_ttl` — or point the rotation at two
-> tokens the previous version never used.**
->
-> Token rotation decides a slot is safe to roll by reading the *mint ledger*:
-> a Workers KV key the broker writes before each R2 mint. Only brokers from
-> this release onward write it. A credential handed out by an older broker is
-> recorded nowhere, and Cloudflare offers no way to list R2 temporary
-> credentials, so it cannot be found or backfilled — it is unenumerable.
->
-> A rotator switched on straight after the upgrade therefore reads an empty
-> ledger, concludes the slot has drained, and rolls it. That kills every
-> credential the old broker minted from it, which starts answering `403`
-> before its stated expiry.
->
-> This applies to **any** slot token with unrecorded children, not only the
-> two-apply upgrade path — including a fresh install handed a token the broker
-> was already using. Nothing can detect it, which is why it is a procedure
-> rather than a check. See
-> [Upgrading an existing deployment](deployment/terraform#upgrading-an-existing-deployment).
+Token rotation decides a slot is safe to roll by reading the *mint ledger*: a
+Workers KV key the broker writes before each R2 mint. Only brokers from this
+release onward write it, and a credential handed out by an older one is
+recorded nowhere — Cloudflare lists no R2 temporary credentials, so it cannot
+be found or backfilled.
 
-Separately, and whether or not you use rotation: the broker from this release
-writes one KV key per R2 mint, and **a failed write fails the request**. On the
-Workers Free plan that spends from the 1,000-writes-a-day allowance, capping
-the broker at 1,000 R2 credentials a day. On a paid plan the cost is noise.
+**You do not have to time anything.** The broker writes a `ledger:epoch` key
+the first time it records a mint and never moves it, and the rotator refuses to
+roll any slot until that key is 24 hours old — the broker's own ceiling on
+`max_ttl`, and so the longest an unrecorded credential can still be alive.
+Enabling rotation immediately after an upgrade is safe; the first rotation just
+waits, logging `rotation.ledger_warming` until it clears.
+
+Whether or not you use rotation: the broker from this release writes one KV key
+per R2 mint, and **a failed write fails the request**. On the Workers Free plan
+that spends from the 1,000-writes-a-day allowance, capping the broker at 1,000
+R2 credentials a day. On a paid plan the cost is noise.
 
 ## Development
 

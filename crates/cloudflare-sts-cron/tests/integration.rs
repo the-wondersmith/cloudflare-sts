@@ -702,6 +702,101 @@ async fn cannot_save_a_stale_marker_from_an_empty_ledger() {
     );
 }
 
+/// The whole drain check rests on "nothing recorded" meaning "nothing alive",
+/// and that is only true for credentials a broker recorded. One upgraded from
+/// a build with no ledger has outstanding credentials that are in no listing
+/// and cannot be put in one — Cloudflare lists no R2 temporary credentials.
+///
+/// So until the ledger has been kept for longer than the longest credential
+/// such a broker could have minted, an empty listing proves nothing and
+/// nothing may be rolled.
+#[tokio::test]
+async fn wont_roll_against_a_ledger_younger_than_a_credential() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    // The broker started recording an hour ago. Anything it minted before
+    // that could still have 23 hours to run.
+    seed(&[], Some(now() - HOUR)).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "a ledger that doesn't reach back past a credential's life cannot clear a slot"
+    );
+    assert!(world.calls("PATCH", "secrets").is_empty());
+}
+
+/// And once it does reach back that far, the same scenario rotates.
+///
+/// Without this the test above would pass just as well against a rotator that
+/// had stopped rotating altogether.
+#[tokio::test]
+async fn rolls_once_the_ledger_reaches_back_past_a_credential() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed(&[], Some(now() - 25 * HOUR)).await;
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.calls("PUT", &format!("tokens/{SLOT_B}/value")).len(),
+        1,
+        "a settled ledger with nothing outstanding should flip"
+    );
+    assert_eq!(world.bound().map(|t| t.id), Some(SLOT_B.to_string()));
+}
+
+/// No epoch at all: the broker has never recorded a mint. That is a deployment
+/// which has served nothing since the upgrade, or one still running a build
+/// that keeps no ledger — and the second never clears on its own, so this is
+/// the case worth a warning rather than an info line.
+#[tokio::test]
+async fn wont_roll_when_the_broker_has_never_recorded_anything() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed(&[], None).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "an empty ledger with no epoch says nothing about what is outstanding"
+    );
+    assert!(world.calls("PATCH", "secrets").is_empty());
+}
+
+/// The epoch gates the *roll*, so it has to be read before the drain check
+/// rather than after: a slot whose ledger looks clear is exactly the one an
+/// unsettled ledger is lying about.
+#[tokio::test]
+async fn checks_the_epoch_even_when_the_slot_looks_clear() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    // Nothing outstanding for either slot, which before the epoch existed was
+    // the green light to roll.
+    seed(&[], Some(now() - HOUR)).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_A).is_empty() && world.writes_to(SLOT_B).is_empty(),
+        "neither slot should be touched while the ledger is still warming"
+    );
+}
+
 /// Rolling its own token would leave the rotator holding a credential it
 /// cannot authenticate with, and nothing — not it, not an operator without
 /// going to the dashboard — could put it back.

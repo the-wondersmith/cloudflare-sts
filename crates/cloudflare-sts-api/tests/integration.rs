@@ -74,6 +74,35 @@ fn ledger_keys() -> Vec<String> {
         .collect()
 }
 
+/// One key's value, or `None` if it isn't there.
+fn kv_text(key: &str) -> Option<String> {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "get",
+            key,
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+            "--text",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    out.status.success().then(|| {
+        // Wrangler prints a banner first; the value is the last non-empty line.
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    })
+}
+
 mod token_exchange_for_jobs {
     use super::*;
 
@@ -482,6 +511,42 @@ mod token_exchange_for_jobs_with_a_bucket {
     /// The key's shape is pinned by unit tests on both sides. What this adds
     /// is that the *handler* passes the right parent and the right TTL —
     /// nothing else proves the ID in the key is the one R2 was given.
+    /// The rotator will not roll anything until the ledger says how far back
+    /// its records go, because an empty listing from a broker that never kept
+    /// one looks exactly like a drained slot. So the broker has to write that
+    /// marker, and a mint is where it does it.
+    ///
+    /// The marker must also never move. It is written once and left alone: a
+    /// later write would push the moment the ledger can be believed further
+    /// out every time, and rotation would never start. Two mints here, and the
+    /// value is the same after both.
+    #[tokio::test]
+    async fn says_from_when_its_records_are_complete_and_never_moves_it() {
+        let _t = start().await;
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        // A timestamp the rotator can measure a day from, not an opaque flag:
+        // a marker it can't parse is one it treats as absent.
+        let first = kv_text("ledger:epoch").expect("a mint should leave the epoch marker behind");
+        let parsed: u64 = first.trim().parse().expect("the epoch is a unix second");
+        assert!(
+            parsed <= now() + 1,
+            "the epoch {parsed} should not be in the future"
+        );
+
+        // Every test in the run shares one namespace, so this may well have
+        // been written by an earlier one. That is the point: it stays put.
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert_eq!(
+            kv_text("ledger:epoch").as_deref(),
+            Some(first.as_str()),
+            "a second mint must not move the epoch"
+        );
+    }
+
     #[tokio::test]
     async fn records_the_mint_under_the_parent_it_used() {
         let _t = start().await;

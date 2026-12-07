@@ -86,6 +86,66 @@ pub const MINT_SLACK: u64 = 60;
 /// seconds out. Exactly sixty is refused.
 const FLOOR: u64 = 61;
 
+/// The key saying when this deployment started keeping the ledger.
+///
+/// Written once, never rewritten, and given no expiry. Outside the `child:`
+/// prefix so a drain listing never sees it.
+const EPOCH: &str = "ledger:epoch";
+
+/// Records that the ledger was being kept as of `now`, if nothing has yet.
+///
+/// # Why this exists
+///
+/// The drain check reads the absence of `child:` keys as "this slot has
+/// nothing outstanding". That inference is only sound for credentials minted
+/// by a broker that writes them, and a broker from before the ledger did not.
+/// Those credentials still name their slot as `parent_access_key_id`, so
+/// rolling it still kills them — but Cloudflare lists no R2 temporary
+/// credentials, so they cannot be found, counted or backfilled.
+///
+/// An empty ledger therefore means one of two things, and the difference
+/// matters: either nothing is outstanding, or the records were never kept.
+/// This key separates them. It says "from this moment on, every mint is
+/// recorded" — so once the broker's own 24h ceiling on `max_ttl` has passed
+/// since it was written, anything unrecorded has expired on its own and an
+/// empty listing means what it appears to mean. The rotator refuses to roll
+/// anything before then, and refuses outright while this key is missing.
+///
+/// Written once and never moved: a later write would push the safe moment
+/// further out forever and rotation would never start.
+///
+/// The read happens on every mint rather than being remembered per isolate.
+/// Caching it would tie whether the key gets rewritten to how long an isolate
+/// happens to live, which is not a thing to reason about for the key the whole
+/// rotation safety check hangs off — and if the key is ever lost, this notices
+/// on the next mint instead of whenever the isolate recycles. One KV read
+/// against a path that already makes several API calls, under a limit of
+/// 100,000 a day on the plan where mints are capped at 1,000.
+///
+/// # Errors
+///
+/// That Workers KV refused the read or the write. The caller fails the mint,
+/// exactly as it does for the `child:` key, because a ledger whose epoch is
+/// missing is one the rotator will refuse to act on at all.
+pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
+    let seen = kv
+        .get(EPOCH)
+        .text()
+        .await
+        .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
+    if seen.is_none() {
+        // A racing isolate may write this too. Both carry near-identical
+        // timestamps and the later one only defers the first rotation by the
+        // difference, so there is nothing to coordinate.
+        kv.put(EPOCH, now.to_string())
+            .map_err(|why| format!("the ledger epoch can't be written: {why}"))?
+            .execute()
+            .await
+            .map_err(|why| format!("the ledger epoch can't be written: {why}"))?;
+    }
+    Ok(())
+}
+
 /// An opaque ID that makes one mint's key distinct from another's in the same
 /// second.
 pub fn mint_id() -> String {
@@ -143,6 +203,9 @@ pub async fn record(
     mint: &str,
     now: u64,
 ) -> Result<(), String> {
+    // Before the child key, so the ledger never holds a record without the
+    // epoch that says how far back its records go.
+    mark_epoch(kv, now).await?;
     let expires_at = expires_at(ttl, now);
     // The credential's own expiry, plus slack, but never so soon that KV
     // refuses it outright. A very short-lived credential would otherwise be
@@ -175,6 +238,18 @@ mod tests {
             key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 999_999_999, "x"),
             "child:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0999999999:x"
         );
+    }
+
+    /// The epoch key is read by the other crate too, so its exact name is as
+    /// much a contract as the `child:` format is, and is pinned on both sides.
+    ///
+    /// It must also stay outside the `child:` prefix: a drain listing walks
+    /// that prefix and treats anything it cannot parse as "not clear", so an
+    /// epoch filed under it would stall every rotation forever.
+    #[test]
+    fn keeps_the_epoch_where_a_drain_listing_wont_trip_over_it() {
+        assert_eq!(EPOCH, "ledger:epoch");
+        assert!(!EPOCH.starts_with(&format!("{KIND}:")));
     }
 
     /// Padding is the whole reason the reader can stop at the first live key.
