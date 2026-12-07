@@ -234,21 +234,25 @@ pub struct Rotation {
 }
 
 impl Rotation {
-    /// The least time that must pass between a flip and the next one for the
-    /// drain check to mean anything.
+    /// The least that must pass between the *handover* and the next flip for
+    /// the drain check to mean anything.
     ///
     /// The ledger is the one thing standing between a roll and a live R2
     /// credential, and it is read from an eventually consistent store. Two
     /// delays stack up behind a key the check needs to see:
     ///
-    /// 1. the flip has to reach the broker before it stops minting on the slot
-    ///    that just went idle ([`PROPAGATION`]), and
+    /// 1. the handover has to reach the broker before it stops minting on the
+    ///    slot that just went idle ([`PROPAGATION`]), and
     /// 2. the key that last mint wrote has to become visible to the rotator
     ///    ([`KV_VISIBILITY`]).
     ///
     /// Rolling before both have elapsed means rolling against a listing that
-    /// could not have shown the mint even if it happened. So no flip happens
-    /// sooner than this, whatever `every` says.
+    /// could not have shown the mint even if it happened.
+    ///
+    /// Measured from the secret's own `modified`, not from the token's — the
+    /// token is updated before the secret is written, so anchoring there
+    /// starts the clock early by the length of the rest of the flip, which is
+    /// exactly the interval this is meant to cover.
     ///
     /// This narrows the window; it does not close it. Cloudflare's figure is
     /// "60 seconds or more", and the propagation term is an assumption. See
@@ -265,14 +269,13 @@ impl Rotation {
     /// skip, and wait a whole further period. The effective rate would halve,
     /// for a jitter of seconds.
     ///
-    /// Leaning early costs nothing: rotating sooner than asked is the
-    /// direction this design wants, and the drain check is what actually
-    /// stops a rotation being unsafe — but only once [`barrier`] has passed,
-    /// which is why that is a floor here and not advice.
+    /// Leaning early costs nothing here, because this is only the *rate*: the
+    /// drain check and [`barrier`] are what decide whether a flip is safe,
+    /// and they are judged separately and against a different clock.
     ///
     /// [`barrier`]: Self::barrier
     pub fn due_after(&self) -> u64 {
-        (self.every - (self.every / 2).min(MARGIN_MS)).max(self.barrier())
+        self.every - (self.every / 2).min(MARGIN_MS)
     }
 
     /// How much life a slot needs left on it to be sure of reaching its next
@@ -608,29 +611,27 @@ mod tests {
         }
     }
 
-    /// Below a couple of minutes the barrier takes over, and it has to: the
-    /// drain check reads an eventually consistent ledger, and rolling before
-    /// a mint could possibly have become visible is rolling against a listing
-    /// that proves nothing.
+    /// The barrier is a property of the stores involved, not of the period,
+    /// so it doesn't move with `every` — and it is judged against the
+    /// secret's own `modified` in [`crate::rotate`], not folded into
+    /// [`Rotation::due_after`]. Folding it in there would measure it from the
+    /// token's timestamp, which is written before the secret is, and so would
+    /// start the clock early by exactly the stretch it exists to cover.
     #[test]
-    fn never_flips_sooner_than_the_ledger_can_be_believed() {
+    fn holds_the_ledger_barrier_apart_from_the_period() {
         let at = |every: &str| {
             let mut value = rotation();
             value["every"] = serde_json::json!(every);
             let r: Rotation = serde_json::from_value(value).expect("it reads");
             (r.due_after(), r.barrier())
         };
-        for every in ["1m", "2m", "30m", "1h"] {
-            let (after, barrier) = at(every);
-            assert!(after >= barrier, "{every}: {after} < {barrier}");
+        let (_, barrier) = at("30m");
+        assert_eq!(barrier, 2 * MINUTE, "a minute each for the two delays");
+        for every in ["1m", "2m", "30m", "1h", "12h"] {
+            assert_eq!(at(every).1, barrier, "{every} should not move it");
         }
-        // At the floor the barrier is what decides, not `every` — a turn is
-        // skipped rather than flipping against a listing it can't trust.
-        let (after, barrier) = at("1m");
-        assert_eq!(after, barrier);
-        assert!(
-            after > MIN_EVERY,
-            "the barrier outlasts a one-minute period"
-        );
+        // And it outlasts the shortest period anyone can ask for, which is
+        // why it has to be its own check rather than a floor on the rate.
+        assert!(barrier > MIN_EVERY);
     }
 }

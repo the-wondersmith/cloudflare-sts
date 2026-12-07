@@ -35,6 +35,45 @@ fn token_count() -> usize {
     world().cloudflare.tokens.len()
 }
 
+/// The mint ledger's keys, read out of the same local namespace the Worker
+/// writes them to.
+///
+/// Read with `wrangler` rather than through the Worker, deliberately: the
+/// broker has no read path for these and should not grow one — it writes
+/// them and never looks at them again. The persist directory is the one
+/// `tests/run.sh` gives `wrangler dev`.
+fn ledger_keys() -> Vec<String> {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "list",
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+            "--prefix",
+            "child:",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    assert!(
+        out.status.success(),
+        "wrangler kv key list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Wrangler prints a banner before the JSON.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json = &stdout[stdout.find('[').expect("a JSON array of keys")..];
+    serde_json::from_str::<Vec<Value>>(json)
+        .expect("a JSON array of keys")
+        .into_iter()
+        .filter_map(|k| k["name"].as_str().map(str::to_string))
+        .collect()
+}
+
 mod token_exchange_for_jobs {
     use super::*;
 
@@ -392,6 +431,100 @@ mod token_exchange_for_jobs_with_a_bucket {
             json!({ "reason": "discarded" }),
         );
         assert!(t.audits("r2.issued").await.is_empty());
+    }
+
+    /// The ledger write is fail-closed, and this is that contract rather than
+    /// its arithmetic.
+    ///
+    /// A credential the rotator can't see is one it is free to roll away at
+    /// any moment, hours later, with nothing tying the outage back to the
+    /// request that caused it. So a ledger write that fails has to stop the
+    /// mint — and the API token already created for this request has to be
+    /// discarded with it, or the broker leaks a token nobody asked for.
+    ///
+    /// The failure is provoked by making `tokens/verify` answer with an
+    /// enormous ID: the key is built from it, so the key goes past Workers
+    /// KV's limit and the write is refused. Contrived as a cause, but it is
+    /// the same path a Free-plan write limit takes, and the namespace here is
+    /// a real local one with no knob to fail on demand.
+    #[tokio::test]
+    async fn refuses_to_mint_a_credential_it_couldnt_record() {
+        let t = start().await;
+        world().cloudflare.verifies_as = Some("p".repeat(600));
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 500, "{}", res.text);
+        assert_error(&res, "server_error");
+
+        assert!(
+            r2_bodies().is_empty(),
+            "no credential may be minted once the record of it has failed"
+        );
+        assert!(
+            t.audits("r2.issued").await.is_empty(),
+            "and none may be reported as issued"
+        );
+        assert_eq!(
+            token_count(),
+            1,
+            "the API token created for this request has to be discarded too"
+        );
+        assert_matches(
+            &t.audit("token.revoke").await.unwrap(),
+            json!({ "reason": "discarded" }),
+        );
+    }
+
+    /// And the other half: a mint that succeeds leaves a key the rotator can
+    /// find, naming the parent it actually used and a deadline the credential
+    /// cannot outlive.
+    ///
+    /// The key's shape is pinned by unit tests on both sides. What this adds
+    /// is that the *handler* passes the right parent and the right TTL —
+    /// nothing else proves the ID in the key is the one R2 was given.
+    #[tokio::test]
+    async fn records_the_mint_under_the_parent_it_used() {
+        let _t = start().await;
+        // Every test in the run shares one local namespace, so the key this
+        // request writes is the one that wasn't there a moment ago.
+        let before_keys: std::collections::BTreeSet<String> = ledger_keys().into_iter().collect();
+        let before = now();
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        let parent = r2_bodies()[0]["parentAccessKeyId"]
+            .as_str()
+            .expect("the R2 call names its parent")
+            .to_string();
+        let ttl = r2_bodies()[0]["ttlSeconds"].as_f64().expect("a ttl") as u64;
+
+        let written: Vec<String> = ledger_keys()
+            .into_iter()
+            .filter(|k| !before_keys.contains(k))
+            .collect();
+        assert_eq!(written.len(), 1, "one mint, one key: {written:?}");
+        let key = &written[0];
+
+        // child:<parent>:<10 digits>:<mint id>
+        let rest = key
+            .strip_prefix(&format!("child:{parent}:"))
+            .unwrap_or_else(|| panic!("{key} should be recorded under the parent R2 was given"));
+        let (digits, mint) = rest.split_at(10);
+        let expires: u64 = digits.parse().expect("ten digits of expiry");
+        assert!(
+            mint.starts_with(':') && mint.len() > 1,
+            "a mint id should follow: {key}"
+        );
+
+        // It must outlast the credential, which R2 stamps when it handles the
+        // request — after this key was written.
+        assert!(
+            expires >= before + ttl,
+            "{expires} should cover a credential minted at or after {before} living {ttl}s"
+        );
+        // And not by so much that it holds a rotation up for no reason.
+        assert!(expires <= now() + ttl + 120, "{expires} is too far out");
     }
 
     #[tokio::test]

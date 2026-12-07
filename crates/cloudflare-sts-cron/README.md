@@ -106,7 +106,10 @@ turn.
 
 **Whether it's due** — the active slot's `modified_on`. The active slot is
 never written while active, so that timestamp *is* the flip that made it
-active.
+active. And separately, **how long ago the handover was** — the secret's own
+`modified`, which is the moment the broker's credential actually changed. The
+first decides the rate; the second decides whether the ledger can be believed
+yet. They are different clocks and the turn waits for both.
 
 **Whether the idle slot has drained** — the mint ledger, below.
 
@@ -198,7 +201,7 @@ One line per turn, as JSON.
 | `rotation.waiting` | Not due yet. |
 | `rotation.draining` | Due, but the idle slot still has credentials outstanding. Normal. |
 | `rotation.frozen` | The two slots don't grant the same things. Nothing was touched. Clears itself. |
-| `rotation.raced` | The value just written was already dead, so another turn was rotating at the same time. The turn rolled again and rewrote. |
+| `rotation.handover_undated` | The store didn't say when the secret was last written, so the barrier is measured from the slot token instead, which runs early. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
 | `rotation.failed` | The turn stopped. Nothing was touched. |
@@ -219,9 +222,13 @@ settings that's days of notice.
   every turn and finding it empty is doing exactly that. `list` is cached like
   `get` — its responses carry a `cache_status`.
 
-  What the rotator does about it: no flip happens sooner than **2 minutes**
-  after the last one, whatever `every` says — one minute for the flip to reach
-  the broker, one for the last mint it made on the old slot to become visible.
+  What the rotator does about it: **no flip happens within two minutes of the
+  previous handover** — one minute for that write to reach the broker, one for
+  the last mint it made on the old slot to become visible. The two minutes run
+  from the secret's own `modified`, not from the slot token's: the token is
+  updated before the secret is written, so measuring there would start the
+  clock early by exactly the stretch this is meant to cover.
+
   That covers the published window. It does not *prove* anything, because
   Cloudflare publishes no bound. If you need a proof rather than a margin, the
   shape that gives one is reading the ledger through the REST API, which goes
@@ -233,10 +240,17 @@ settings that's days of notice.
 
 - **Nothing serializes turns.** Two turns at once would both prepare the same
   slot, and the loser's write would put a value into the secret that the
-  winner's roll had already killed. The turn checks the value again after
-  writing it and rolls once more if it is dead, which closes the gap to a
-  single call and logs `rotation.raced` — but a second failure gives up and
-  says so rather than rolling forever.
+  winner's roll had already killed — leaving the broker unable to
+  authenticate until the next flip repairs it.
+
+  The turn checks the value again after writing it, so this is caught and
+  logged rather than silent. It deliberately does **not** roll again to fix
+  the secret: by then the winner's value has been the broker's for however
+  long the race took, and the broker may have minted R2 credentials from that
+  very slot. Rolling it would revoke them permanently, and the ledger can't
+  rule it out — those mints are seconds old, and KV takes up to a minute to
+  show them. A broker that fails until the next flip is recoverable; a revoked
+  credential is not.
 
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself

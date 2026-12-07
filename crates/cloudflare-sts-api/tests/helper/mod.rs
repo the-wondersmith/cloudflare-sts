@@ -486,6 +486,15 @@ pub struct FakeCloudflare {
     pub fail_create: bool,
     pub fail_r2: bool,
     pub fail_access: bool,
+    /// Answer `tokens/verify` with this ID instead of the token's own.
+    ///
+    /// The mint ledger's key is built from that ID, so a long enough one
+    /// pushes the key past Workers KV's 512-byte limit and the write fails.
+    /// That is the only way this harness can reach the "the ledger couldn't
+    /// be written" path: the namespace is a real local one, and there is no
+    /// knob on it to make a write fail. The cause is contrived; the path it
+    /// exercises is exactly the one a Free-plan write limit would take.
+    pub verifies_as: Option<String>,
     seq: u32,
 }
 
@@ -523,6 +532,7 @@ impl FakeCloudflare {
             fail_create: false,
             fail_r2: false,
             fail_access: false,
+            verifies_as: None,
             seq: 0,
         };
         fake.add(
@@ -616,9 +626,11 @@ impl FakeCloudflare {
         // Everything below takes the Cloudflare token, except verify, which takes the presented one.
         if method == Method::GET && path == format!("{acct}/tokens/verify") {
             return match self.tokens.values().find(|t| t.value == auth) {
-                Some(t) => {
-                    envelope(json!({ "id": t.id, "status": t.status, "expires_on": t.expires_on }))
-                }
+                Some(t) => envelope(json!({
+                    "id": self.verifies_as.clone().unwrap_or_else(|| t.id.clone()),
+                    "status": t.status,
+                    "expires_on": t.expires_on,
+                })),
                 None => api_error(401, "Invalid API Token"),
             };
         }

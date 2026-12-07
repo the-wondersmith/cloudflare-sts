@@ -370,9 +370,15 @@ async fn doesnt_write_a_value_that_isnt_the_slot_it_rolled() {
 /// looks right — the marker names the slot that is really active, both tokens
 /// are active and match — so the next turn would find nothing wrong and wait
 /// a whole period. Checking the value again *after* the write is what catches
-/// it, and the turn rolls once more rather than leaving it dead.
+/// it.
+///
+/// And then it stops. Rolling again to repair the secret would be rolling a
+/// slot the other turn has already published, which the broker may have
+/// minted from in the meantime — killing those credentials permanently, for
+/// an outage that heals itself at the next flip. The ledger can't rule it out
+/// either: mints that new aren't visible yet.
 #[tokio::test]
-async fn rewrites_the_secret_when_another_turn_rolled_the_slot_underneath_it() {
+async fn stops_rather_than_rolling_a_slot_another_turn_may_have_published() {
     start().await;
     {
         let mut world = world();
@@ -383,41 +389,63 @@ async fn rewrites_the_secret_when_another_turn_rolled_the_slot_underneath_it() {
 
     let world = world();
     assert_eq!(
+        world.calls("PUT", &format!("tokens/{SLOT_B}/value")).len(),
+        1,
+        "the slot must not be rolled a second time to repair the secret: the other turn has \
+         published it, and the broker may have minted from it since"
+    );
+    assert_eq!(
         world.calls("PATCH", "secrets").len(),
-        2,
-        "the first write was lost to the race and has to be made again"
-    );
-    assert_eq!(
-        world.bound().map(|t| t.id),
-        Some(SLOT_B.to_string()),
-        "and the secret must end up holding a value that is really slot B's"
-    );
-    assert_eq!(
-        world.marked(),
-        Some(marker(SLOT_B)),
-        "with the marker still naming it"
+        1,
+        "and the secret must not be written again either"
     );
 }
 
-/// But only once. Two turns each repairing forever is the same race with more
-/// steps, and a value that is killed twice means something bigger is wrong —
-/// a second rotator, or a person rolling these by hand. That is worth
-/// stopping for rather than spending the rotation on.
+/// The barrier is about how long the broker has had the *new* value, so it
+/// runs from the secret's write. The token is updated before that write, so
+/// measuring from the token starts the clock early by the rest of the flip —
+/// and the whole point of the interval is to cover that stretch.
 #[tokio::test]
-async fn gives_up_rather_than_rolling_forever_against_whatever_is_racing_it() {
+async fn measures_the_barrier_from_the_write_not_from_the_token() {
     start().await;
     {
         let mut world = world();
+        // Due on the period, and the token says the flip was long ago...
         world.ready(now() - 2 * HOUR);
-        world.steals_the_value_after = 5;
+        // ...but the secret was written moments ago, which is when the broker
+        // actually changed hands.
+        world
+            .secrets
+            .values_mut()
+            .for_each(|s| s.modified = Some(now() - 5));
     }
     turn().await;
 
     let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty() && world.calls("PATCH", "secrets").is_empty(),
+        "a handover five seconds old is inside the barrier, however old the token looks"
+    );
+}
+
+/// And the same world, once the barrier has run out.
+#[tokio::test]
+async fn flips_once_the_write_is_old_enough_to_have_reached_the_broker() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        world
+            .secrets
+            .values_mut()
+            .for_each(|s| s.modified = Some(now() - 10 * MINUTE));
+    }
+    turn().await;
+
     assert_eq!(
-        world.calls("PUT", &format!("tokens/{SLOT_B}/value")).len(),
-        2,
-        "one roll, one repair, and then it stops"
+        world().bound().map(|t| t.id),
+        Some(SLOT_B.to_string()),
+        "past the barrier and clear of the ledger, the flip should happen"
     );
 }
 
@@ -620,10 +648,17 @@ async fn alternates_between_the_two_slots() {
     turn().await;
     assert_eq!(world().bound().map(|t| t.id), Some(SLOT_B.to_string()));
 
-    // A period passes. Slot A has drained.
+    // A period passes. Slot A has drained, and the handover that made B
+    // active is long enough ago for the broker to have it — both clocks have
+    // to move, because the turn judges the rate from the token and the
+    // barrier from the write.
     {
         let mut world = world();
         world.tokens.get_mut(SLOT_B).expect("slot B").modified_on = now() - 2 * HOUR;
+        world
+            .secrets
+            .values_mut()
+            .for_each(|s| s.modified = Some(now() - 2 * HOUR));
         world.requests.clear();
     }
     turn().await;

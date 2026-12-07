@@ -150,6 +150,10 @@ pub struct StoredSecret {
     pub value: String,
     pub scopes: Option<Vec<String>>,
     pub comment: Option<String>,
+    /// When the secret was last written — the handover itself, which is what
+    /// the rotator measures its visibility barrier from. `None` stands in for
+    /// a store that doesn't say, which the rotator has to cope with.
+    pub modified: Option<i64>,
 }
 
 /// One call the rotator made.
@@ -244,6 +248,9 @@ impl World {
                 value: "slot-a-value".into(),
                 scopes: Some(vec!["workers".into()]),
                 comment: Some(marker(SLOT_A)),
+                // The flip that made A active wrote the secret a moment after
+                // it updated the token, as a real one does.
+                modified: Some(flipped_at + 1),
             },
         );
     }
@@ -526,6 +533,9 @@ async fn cloudflare(
                 if let Some(comment) = &s.comment {
                     out["comment"] = comment.as_str().into();
                 }
+                if let Some(modified) = s.modified {
+                    out["modified"] = stamp(modified).into();
+                }
                 out
             })
             .collect();
@@ -574,6 +584,13 @@ async fn cloudflare(
                     .collect(),
             );
         }
+        // The write is the handover, and this is when it happened.
+        secret.modified = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or_default(),
+        );
         let id = secret.id.clone();
         let written = secret.value.clone();
         // Another turn, rolling the same slot the moment this write lands.

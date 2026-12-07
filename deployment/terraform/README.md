@@ -550,12 +550,12 @@ time rather than quietly rounded to whatever the trigger happened to say.
 
 It remains a **ceiling, not a promise**. A slot can only be rolled once every
 credential it fathered has expired, which takes up to your longest `max_ttl`
-after it stops being active, and no flip happens within two minutes of the last
-one regardless — the ledger is eventually consistent, and that is how long a
-mint made just before the previous flip may take to become visible. So the
-period that actually happens is `max(every, max_ttl, 2m)`, and setting `every`
-below either is a way of saying "as often as draining allows" — the rotator
-logs the deferral rather than treating it as a fault.
+after it stops being active, and no flip happens within two minutes of the
+previous handover regardless — the ledger is eventually consistent, and that
+is how long a mint made just before that handover may take to become visible.
+So the period that actually happens is `max(every, max_ttl, 2m)`, and setting
+`every` below either is a way of saying "as often as draining allows" — the
+rotator logs the deferral rather than treating it as a fault.
 
 ### Changing which secret the broker uses
 

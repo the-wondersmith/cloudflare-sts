@@ -34,6 +34,7 @@
 //! ledger is the cross-check for that — see [`rotate`](crate::rotate) — and
 //! the marker text says it shouldn't be edited.
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use worker::Method;
@@ -90,6 +91,20 @@ pub struct Stored {
     /// Which slot's value this holds, as the last write recorded it.
     #[serde(default)]
     pub comment: Option<String>,
+    /// When the secret was last written.
+    ///
+    /// This is the handover itself — the moment the broker's credential
+    /// changed — which is what the rotator measures its visibility barrier
+    /// from. The token's own `modified_on` is set by the update that precedes
+    /// this write, so it runs early by however long the rest of the flip took.
+    ///
+    /// Not trusted to the millisecond, and it doesn't have to be: the read
+    /// path lags the write by a couple of hundred milliseconds in either
+    /// direction, against a barrier measured in minutes. A different design
+    /// that compared two readings of this for equality was abandoned for
+    /// exactly that lag; measuring elapsed time against it is fine.
+    #[serde(default)]
+    pub modified: Option<DateTime<Utc>>,
 }
 
 impl Stored {

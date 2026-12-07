@@ -153,15 +153,41 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
     }
 
     // The active slot is never written while it is active, so the last time it
-    // was written is the flip that made it active.
+    // was written is the flip that made it active. That is the right clock for
+    // the *rate*: it is what `every` is counted from.
     let flipped_at = active
         .modified_on
         .ok_or_else(|| format!("tokens.get {} didn't say when it changed", active.id))?;
     let due_in = (flipped_at + TimeDelta::milliseconds(rotation.due_after() as i64)) - now;
-    if due_in > TimeDelta::zero() {
+
+    // And a different clock for the safety barrier. The handover is the
+    // secret's write, not the token update that preceded it: the broker goes
+    // on minting from the old slot until the new value reaches it, so the
+    // interval that has to elapse starts when the secret changed. Anchoring
+    // this on `modified_on` would start it early by the length of the rest of
+    // the flip — the verify and the write — which is precisely the stretch it
+    // exists to cover.
+    //
+    // A secret that doesn't say falls back to the token, which is where this
+    // used to be measured: no worse than before, and the turn says so.
+    let handover = secret.modified.unwrap_or_else(|| {
+        warn!(
+            event = "rotation.handover_undated",
+            secret = %secret.name,
+            message = "the store didn't say when this secret was last written, so the barrier is \
+                       measured from the slot's own timestamp, which runs early",
+        );
+        flipped_at
+    });
+    let settled_in = (handover + TimeDelta::milliseconds(rotation.barrier() as i64)) - now;
+
+    // Whichever has longer to run. They answer different questions, so the
+    // turn waits for both.
+    let wait = due_in.max(settled_in);
+    if wait > TimeDelta::zero() {
         return Ok(Outcome::NotDue {
             active: active.id,
-            due_in,
+            due_in: wait,
         });
     }
 
@@ -197,13 +223,20 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
 /// the next turn finds nothing wrong and waits a full period before touching
 /// anything. A quiet outage, for as long as `every`.
 ///
-/// So the value is checked again *after* the write, not only before it. The
-/// window between the two is a single call, and a turn that loses it rolls
-/// once more and writes again rather than leaving a dead value behind. One
-/// repair, not a loop: two turns each repairing forever is the same race with
-/// more steps, and a second failure means something bigger is wrong — a
-/// second rotator, or a person rolling these tokens by hand — which is worth
-/// stopping and saying.
+/// So the value is checked again *after* the write, and a turn that finds its
+/// own write already dead stops and says so, loudly.
+///
+/// It deliberately does **not** roll again to repair the secret. By the time
+/// the loser notices, the winner's value has been the broker's for however
+/// long the race took, and the broker may already have minted R2 credentials
+/// from this very slot. Rolling it to fix the secret would kill them —
+/// permanently, with no way to enumerate what was lost. The ledger cannot
+/// rule it out either: those mints are seconds old and Workers KV takes up to
+/// a minute to show them.
+///
+/// That is the trade this whole design makes everywhere else, so it makes it
+/// here too: a broker that fails until the next flip is recoverable, a
+/// revoked credential is not.
 async fn prepare_and_flip(
     api: &Api,
     rotation: &Rotation,
@@ -217,24 +250,12 @@ async fn prepare_and_flip(
     // What the broker will actually get when it next reads the secret. Every
     // check before this was of a value nothing else had reason to touch yet;
     // this is the first one taken after it became the broker's.
-    if api.still_valid(&value).await?.as_deref() == Some(standby.id.as_str()) {
-        return Ok(Outcome::Flipped {
-            to: standby.id,
-            until,
-        });
-    }
-
-    warn!(
-        event = "rotation.raced",
-        slot = %standby.id,
-        message = "the value just written to the secret no longer authenticates, so another turn \
-                   rolled this slot in between; rolling once more and rewriting",
-    );
-    let value = write_slot(api, rotation, secret, &standby, until).await?;
     if api.still_valid(&value).await?.as_deref() != Some(standby.id.as_str()) {
         return Err(format!(
-            "the value written for slot {} was killed again before it could be used, so something \
-             else is rolling these tokens; the secret may hold a value that doesn't authenticate",
+            "the value just written for slot {} no longer authenticates, so another turn rolled \
+             this slot at the same time; the secret holds a value the broker can't use and the \
+             next flip is what will repair it. This turn will not roll again: that slot may \
+             already have minted credentials for the other turn, and rolling would revoke them",
             standby.id
         ));
     }
