@@ -985,3 +985,73 @@ run "allows_a_short_period_when_the_overlap_is_accepted" {
     error_message = "the acknowledged short period should plan, and still generate its own cron"
   }
 }
+
+# Rotation has to be additive on the broker too, not just on the rotator.
+#
+# The broker keeps a mint ledger only because rotation needs it, and keeping
+# one is not free: it is a Workers KV write before every R2 mint, on the
+# request's own path, that fails the request when it fails. A deployment that
+# never asked for rotation must not pay that — no writes, no new failure, and
+# nothing taken out of the Workers Free plan's daily write allowance.
+#
+# The binding is the whole of the opt-in. Without it `Config::load` leaves the
+# broker's ledger `None` and every call site is skipped, so this assertion is
+# what stands between an unrotated deployment and the behaviour it never asked
+# for.
+run "doesnt_give_the_broker_a_ledger_when_rotation_is_off" {
+  command = plan
+
+  assert {
+    condition = length([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding if binding.name == "CLOUDFLARE_STS_API_LEDGER_KV"
+    ]) == 0
+    error_message = "the broker must not be bound to a mint ledger unless token_rotation is set"
+  }
+
+  # And the policy binding is still there, because that is not optional.
+  assert {
+    condition = length([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding if binding.name == "CLOUDFLARE_STS_API_POLICY_KV"
+    ]) == 1
+    error_message = "the broker still reads its policy from KV"
+  }
+}
+
+# And the other half: opting in binds it, in the same apply that creates the
+# rotator, so the two never disagree about whether a ledger is being kept.
+run "gives_the_broker_a_ledger_when_rotation_is_on" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "24h"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition = length([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding if binding.name == "CLOUDFLARE_STS_API_LEDGER_KV"
+    ]) == 1
+    error_message = "a rotating deployment's broker must keep the mint ledger"
+  }
+
+  # The rotator reads the ledger the broker writes, so they have to name the
+  # same namespace. Different namespaces would leave the rotator listing an
+  # empty ledger and concluding every slot had drained.
+  assert {
+    condition = one([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding.namespace_id if binding.name == "CLOUDFLARE_STS_API_LEDGER_KV"
+      ]) == one([
+      for binding in cloudflare_worker_version.rotator[0].bindings :
+      binding.namespace_id if binding.name == "CLOUDFLARE_STS_CRON_LEDGER_KV"
+    ])
+    error_message = "the broker and the rotator must use the same ledger namespace"
+  }
+}

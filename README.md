@@ -90,6 +90,16 @@ If a stored secret is acceptable to you, it's less to run.
 
 ## Upgrading to a release with the mint ledger
 
+**If you don't use token rotation, nothing changes.** The broker is bound to
+the mint ledger only when the Terraform module's `token_rotation` is set, and
+without that binding it keeps no ledger: no extra Workers KV reads or writes,
+no request that can fail for a reason that didn't exist before, and nothing
+taken out of the Free plan's write allowance. Rotation is additive on both
+sides — opting in is what turns the ledger on, exactly as deploying the
+rotator at all is what turns rotation on.
+
+The rest of this section is about deployments that do opt in.
+
 Token rotation decides a slot is safe to roll by reading the *mint ledger*: a
 Workers KV key the broker writes before each R2 mint. Only brokers from this
 release onward write it, and a credential handed out by an older one is
@@ -124,10 +134,11 @@ logging `rotation.ledger_warming` until it clears.
 > that writes nothing leaves nothing to tell apart from a broker nobody is
 > calling. Only whoever performed the rollback knows it happened.
 
-Whether or not you use rotation: the broker from this release writes one KV key
-per R2 mint, and **a failed write fails the request**. On the Workers Free plan
-that spends from the 1,000-writes-a-day allowance, capping the broker at 1,000
-R2 credentials a day. On a paid plan the cost is noise.
+Once you have opted in, the broker writes one KV key per R2 mint, and **a
+failed write fails the request**. On the Workers Free plan that spends from the
+1,000-writes-a-day allowance, capping the broker at 1,000 R2 credentials a day.
+On a paid plan the cost is noise. This is the price of rotation, and it is
+charged only to deployments that asked for it.
 
 ## Development
 

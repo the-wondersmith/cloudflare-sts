@@ -215,6 +215,11 @@ impl TokenServiceHandler {
         // The marker saying how far back the ledger's records go, written by
         // whichever request gets there first.
         //
+        // Nothing at all on a deployment that hasn't opted into rotation:
+        // there is no ledger binding, so there is no ledger, and this is one
+        // of the two places that would otherwise be a behavioural difference
+        // the operator never asked for.
+        //
         // Here rather than beside the mint below, and that placement is the
         // point: a deployment whose profiles issue only Cloudflare tokens or
         // Access credentials never enters the bucket branch at all. Leaving it
@@ -228,7 +233,9 @@ impl TokenServiceHandler {
         // the next request tries again. Failing a caller's request to protect
         // a condition that is already fail-safe would trade an outage for
         // nothing.
-        if let Err(why) = ledger::mark_epoch(self.config.ledger(), now).await {
+        if let Some(ledger) = self.config.ledger()
+            && let Err(why) = ledger::mark_epoch(ledger, now).await
+        {
             warn!(event = "ledger.epoch_unwritten", message = %why);
         }
         // In whole seconds, which is what the tokens API takes.
@@ -312,15 +319,17 @@ impl TokenServiceHandler {
                 // carrying that expiry would tell the rotator the slot had
                 // drained while the credential was still good for it.
                 let mint = ledger::mint_id();
-                ledger::record(
-                    self.config.ledger(),
-                    &parent_access_key_id,
-                    ttl / 1000,
-                    &mint,
-                    Date::now().as_millis() / 1000,
-                )
-                .await
-                .map_err(|why| Error::new(ErrorCode::ServerError, why))?;
+                if let Some(ledger) = self.config.ledger() {
+                    ledger::record(
+                        ledger,
+                        &parent_access_key_id,
+                        ttl / 1000,
+                        &mint,
+                        Date::now().as_millis() / 1000,
+                    )
+                    .await
+                    .map_err(|why| Error::new(ErrorCode::ServerError, why))?;
+                }
 
                 let request = R2TempAccessCredsRequest {
                     bucket: bucket.name.clone(),

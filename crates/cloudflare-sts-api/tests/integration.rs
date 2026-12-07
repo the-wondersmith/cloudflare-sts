@@ -661,6 +661,63 @@ mod token_exchange_for_jobs_with_a_bucket {
         assert!(expires <= now() + ttl + 120, "{expires} is too far out");
     }
 
+    /// Rotation has to be additive on the broker's side too.
+    ///
+    /// A deployment that never opted in doesn't get the ledger binding, and
+    /// without it the broker must behave exactly as one from before the ledger
+    /// existed: mint the R2 credential, write nothing to Workers KV, and take
+    /// nothing out of the Free plan's thousand writes a day. Keeping a ledger
+    /// is not free — it is a write on the request's own path that fails the
+    /// request when it fails — and nobody who declined rotation should pay it.
+    ///
+    /// `BROKER_UNROTATED` is the same build under
+    /// `wrangler.unrotated.toml`, sharing this one's KV namespace so the keys
+    /// it must not have written are the keys this test can look for.
+    #[tokio::test]
+    async fn keeps_no_ledger_at_all_without_the_binding_that_opts_in() {
+        let _t = start().await;
+        kv_delete("ledger:epoch");
+        assert_eq!(
+            kv_text("ledger:epoch"),
+            None,
+            "the epoch has to be gone before this proves anything"
+        );
+        let before: std::collections::BTreeSet<String> = ledger_keys().into_iter().collect();
+
+        // The same exchange that writes a ledger key on a rotating deployment.
+        let res = job_token_at(
+            BROKER_UNROTATED,
+            &state_repo("state-and-deploy", json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            res.status, 200,
+            "the credential is still minted, and nothing about the request changes: {}",
+            res.text
+        );
+        assert_eq!(
+            r2_bodies().len(),
+            1,
+            "it really did mint an R2 credential, so the write it skipped was the ledger's"
+        );
+
+        assert_eq!(
+            ledger_keys()
+                .into_iter()
+                .filter(|key| !before.contains(key))
+                .collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "a broker with no ledger binding must not record mints"
+        );
+        assert_eq!(
+            kv_text("ledger:epoch"),
+            None,
+            "nor claim the ledger reaches back to now, which would tell a \
+             rotator its records were complete when it keeps none"
+        );
+    }
+
     #[tokio::test]
     async fn refuses_without_calling_cloudflare_when_a_claim_cant_be_used_in_the_prefix() {
         let t = start().await;

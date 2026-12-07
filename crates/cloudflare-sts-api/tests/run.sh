@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 STORE=00000000000000000000000000000000
 PERSIST=.wrangler/integration
 LOG=${CLOUDFLARE_STS_API_LOG:-$PWD/.wrangler/integration.log}
-trap '[ -n "${DEV:-}" ] && kill "$DEV" 2>/dev/null; wait 2>/dev/null || true' EXIT
+trap '[ -n "${DEV:-}" ] && kill "$DEV" 2>/dev/null; [ -n "${UNROTATED:-}" ] && kill "$UNROTATED" 2>/dev/null; wait 2>/dev/null || true' EXIT
 
 rm -rf "$PERSIST" && mkdir -p "$PERSIST"
 secret() {
@@ -28,10 +28,26 @@ kv policy tests/policy.cedar
 
 wrangler dev --persist-to "$PERSIST" --test-scheduled >"$LOG" 2>&1 &
 DEV=$!
-for _ in $(seq 120); do
-  curl -s -o /dev/null http://127.0.0.1:8790/ && break
-  kill -0 "$DEV" 2>/dev/null || { cat "$LOG"; exit 1; }
-  sleep 1
+
+# The same build with no mint-ledger binding: a deployment that never opted
+# into rotation. Sharing $PERSIST means it shares the policy, the secrets and
+# the KV namespace, so a test can exchange at it and then look for the keys it
+# must not have written.
+# Its own log, not $LOG. The audit assertions read $LOG as the first Worker's
+# event stream, and a second Worker's lines interleaved into it would be read
+# as the first one's.
+wrangler dev --config wrangler.unrotated.toml --persist-to "$PERSIST" >"$LOG.unrotated" 2>&1 &
+UNROTATED=$!
+
+for port in 8790 8792; do
+  for _ in $(seq 120); do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" && break
+    kill -0 "$DEV" 2>/dev/null && kill -0 "$UNROTATED" 2>/dev/null || {
+      cat "$LOG" "$LOG.unrotated"
+      exit 1
+    }
+    sleep 1
+  done
 done
 
 CLOUDFLARE_STS_API_LOG="$LOG" cargo test --features integration --test integration -- --test-threads=1 "$@"

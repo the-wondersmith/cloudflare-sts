@@ -176,7 +176,10 @@ This replaces guessing. The old design waited out a fixed `overlap` long enough
 to cover the worst case, which meant a floor of about three days on the rotation
 period. Now it rolls as soon as the ledger says nothing is outstanding.
 
-**Two consequences worth knowing:**
+**Two consequences worth knowing**, both of which apply only once rotation is
+turned on — the broker is bound to the ledger namespace only when
+`token_rotation` is set, and without that binding it keeps no ledger and the
+costs below are not charged at all:
 
 - The write happens *before* the mint, and **a failure fails the request**. A
   credential the rotator can't see is one it's free to kill at any moment, hours

@@ -31,6 +31,10 @@ use serde_json::{Map, Value, json};
 /// Where `tests/run.sh` serves the Worker. It's also the broker's own URL in the
 /// test policy, and the audience of the stand-in issuers' tokens.
 pub const BROKER: &str = "http://127.0.0.1:8790";
+/// The same build, deployed without the mint-ledger binding: a broker on a
+/// deployment that never opted into token rotation. See
+/// `wrangler.unrotated.toml`.
+pub const BROKER_UNROTATED: &str = "http://127.0.0.1:8792";
 pub const AUDIENCE: &str = BROKER;
 
 /// Where the stand-ins listen; `wrangler.toml` points the Worker here.
@@ -299,8 +303,20 @@ async fn reply(response: reqwest::Response) -> Reply {
 
 /// POSTs a form to the Worker.
 pub async fn post_form(path: &str, form: &[(&str, &str)]) -> Reply {
+    post_form_to(BROKER, path, form).await
+}
+
+/// The same, against a specific instance.
+///
+/// There are two: the one `wrangler.toml` describes, and the one
+/// `wrangler.unrotated.toml` describes on [`BROKER_UNROTATED`], which is the
+/// same build with the mint-ledger binding left off. Both read the same
+/// policy, so a token minted for [`AUDIENCE`] is good at either — the broker
+/// checks the audience against the policy's provider, not against its own
+/// host.
+pub async fn post_form_to(broker: &str, path: &str, form: &[(&str, &str)]) -> Reply {
     let response = reqwest::Client::new()
-        .post(format!("{BROKER}{path}"))
+        .post(format!("{broker}{path}"))
         .form(form)
         .send()
         .await
@@ -331,13 +347,18 @@ pub async fn call(method: Method, path: &str) -> Reply {
 
 /// Exchanges a job's OIDC token at `POST /oauth/token`, with the broker's own fields.
 pub async fn job_token(jwt: &str, fields: &[(&str, &str)]) -> Reply {
+    job_token_at(BROKER, jwt, fields).await
+}
+
+/// The same, against a specific instance — see [`post_form_to`].
+pub async fn job_token_at(broker: &str, jwt: &str, fields: &[(&str, &str)]) -> Reply {
     let mut form = vec![
         ("grant_type", GRANT),
         ("subject_token", jwt),
         ("subject_token_type", ID_TOKEN),
     ];
     form.extend_from_slice(fields);
-    post_form("/oauth/token", &form).await
+    post_form_to(broker, "/oauth/token", &form).await
 }
 
 /// Revokes `token` at `POST /oauth/revoke`, form-encoded as RFC 7009 has it.

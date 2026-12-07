@@ -34,6 +34,14 @@ CLOUDFLARE_STS_API_CLOUDFLARE_URL = "http://127.0.0.1:8791/cloudflare/client/v4"
 binding = "CLOUDFLARE_STS_API_POLICY_KV"
 id = "00000000000000000000000000000000"
 
+# The mint ledger, which the Terraform module binds only when `token_rotation`
+# is set. Bound here because most of the suite exercises a rotating
+# deployment; `wrangler.unrotated.toml` is the same build without it, and
+# tests/run.sh serves both.
+[[kv_namespaces]]
+binding = "CLOUDFLARE_STS_API_LEDGER_KV"
+id = "00000000000000000000000000000000"
+
 # Secrets Store only: a plain `wrangler secret` is refused.
 [[secrets_store_secrets]]
 binding = "CLOUDFLARE_STS_API_CLOUDFLARE_TOKEN"

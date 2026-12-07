@@ -99,7 +99,7 @@ resource "cloudflare_worker_version" "this" {
     },
   ]
 
-  bindings = [
+  bindings = concat([
     {
       name = "CLOUDFLARE_STS_API_ACCOUNT_ID"
       type = "plain_text"
@@ -117,7 +117,23 @@ resource "cloudflare_worker_version" "this" {
       store_id    = var.cloudflare_token_secret.secret_store_id
       secret_name = var.cloudflare_token_secret.secret_name
     },
-  ]
+    ],
+    # The mint ledger, and only when `token_rotation` is set. Rotation has to
+    # be additive on this side too: without this binding the broker keeps no
+    # ledger, writes nothing to KV on the R2 path, and cannot fail a request
+    # for a reason that didn't exist before it. Being bound is the whole of
+    # the opt-in, as being deployed is the rotator's.
+    #
+    # The same namespace the policy lives in, under its own name. Adding or
+    # removing it is a binding change, so the broker is redeployed in the same
+    # apply that creates or destroys the rotator, and the two never disagree
+    # about whether a ledger is being kept.
+    local.rotation ? [{
+      name         = "CLOUDFLARE_STS_API_LEDGER_KV"
+      type         = "kv_namespace"
+      namespace_id = cloudflare_workers_kv_namespace.policy.id
+    }] : [],
+  )
 }
 
 # Promote the new version to 100% of traffic.

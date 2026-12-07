@@ -94,20 +94,22 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<HttpResponse
 /// The hourly cleanup of expired `cloudflare-sts:` tokens.
 ///
 /// Also where the mint ledger's epoch gets established on a broker nobody is
-/// calling. Marking it on the exchange path alone would leave a deployment
-/// that serves no requests without one — and the rotator refuses to roll *or
-/// extend* a slot until the epoch is old enough, so its slots would run down
-/// to their expiry while both Workers sat there healthy. A cron fires whether
-/// or not anyone is asking for credentials, which is exactly the property
-/// needed.
+/// calling — on a deployment that has opted into rotation, and nowhere else.
+/// Marking it on the exchange path alone would leave a deployment that serves
+/// no requests without one — and the rotator refuses to roll *or extend* a
+/// slot until the epoch is old enough, so its slots would run down to their
+/// expiry while both Workers sat there healthy. A cron fires whether or not
+/// anyone is asking for credentials, which is exactly the property needed.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let deleted = match Config::load(&env).await {
         Ok(config) => {
             let config = Arc::new(config);
-            let now = worker::Date::now().as_millis() / 1000;
-            if let Err(why) = service::ledger::mark_epoch(config.ledger(), now).await {
-                tracing::warn!(event = "ledger.epoch_unwritten", message = %why);
+            if let Some(ledger) = config.ledger() {
+                let now = worker::Date::now().as_millis() / 1000;
+                if let Err(why) = service::ledger::mark_epoch(ledger, now).await {
+                    tracing::warn!(event = "ledger.epoch_unwritten", message = %why);
+                }
             }
             TokenServiceHandler::new(config).cleanup().await
         }

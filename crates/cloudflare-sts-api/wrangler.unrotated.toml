@@ -1,0 +1,45 @@
+# The broker on a deployment that never opted into token rotation: the same
+# build as wrangler.toml, on another port, with the mint-ledger binding left
+# off.
+#
+# That omission is the whole of the test. Rotation has to be additive on this
+# side as well as the rotator's, so a broker without the binding must keep no
+# ledger at all — no Workers KV reads, no writes before an R2 mint, no request
+# that can fail for a reason that didn't exist before the ledger did, and
+# nothing taken out of the Workers Free plan's daily write allowance. The
+# Terraform module binds `CLOUDFLARE_STS_API_LEDGER_KV` only when
+# `token_rotation` is set, and this config is what proves the Worker holds up
+# its end of that.
+#
+# Everything else matches wrangler.toml deliberately: the same policy
+# namespace, the same secrets, the same stand-in Cloudflare API. The audience
+# stays the other instance's URL because the broker checks a token's audience
+# against the policy's provider rather than against its own host, so one
+# token works at both.
+name = "cloudflare-sts-api-unrotated"
+main = "build/index.js"
+compatibility_date = "2026-08-15"
+
+[build]
+command = "worker-build --dev --features stand-ins"
+
+[dev]
+port = 8792
+
+[observability]
+enabled = true
+
+[vars]
+CLOUDFLARE_STS_API_ACCOUNT_ID = "0123456789abcdef0123456789abcdef"
+CLOUDFLARE_STS_API_CLOUDFLARE_URL = "http://127.0.0.1:8791/cloudflare/client/v4"
+
+[[kv_namespaces]]
+binding = "CLOUDFLARE_STS_API_POLICY_KV"
+id = "00000000000000000000000000000000"
+
+# No CLOUDFLARE_STS_API_LEDGER_KV. That is the point of this file.
+
+[[secrets_store_secrets]]
+binding = "CLOUDFLARE_STS_API_CLOUDFLARE_TOKEN"
+store_id = "00000000000000000000000000000000"
+secret_name = "cloudflare-token"

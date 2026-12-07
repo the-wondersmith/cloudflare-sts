@@ -501,7 +501,13 @@ policy in, and the rotator reads those records to tell when a slot is safe to
 roll.
 
 This is the broker's only part in rotation, and the only change turning it on
-makes to the broker at all.
+makes to the broker at all. Leaving `token_rotation` unset leaves the broker
+exactly as it was: the module adds the `CLOUDFLARE_STS_API_LEDGER_KV` binding
+only when rotation is configured, and a broker without it keeps no ledger, so
+neither of the costs below is charged to a deployment that didn't ask for
+rotation. Setting `token_rotation` adds the binding in the same apply that
+creates the rotator, so the two never disagree about whether a ledger is being
+kept.
 
 Two things follow:
 

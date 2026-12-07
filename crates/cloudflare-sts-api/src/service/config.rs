@@ -47,6 +47,17 @@ const ACCOUNT_KEY: &str = "CLOUDFLARE_STS_API_ACCOUNT_ID";
 /// The Workers KV binding the policy is read from.
 const POLICY_BINDING: &str = "CLOUDFLARE_STS_API_POLICY_KV";
 
+/// The Workers KV binding the mint ledger is written to.
+///
+/// Bound only on a deployment that has opted into token rotation, and the
+/// Terraform module binds it in the same apply that creates the rotator.
+/// Separate from [`POLICY_BINDING`] even though it names the same namespace,
+/// because the two are no longer the same question: the policy binding is
+/// what the broker needs to serve a request at all, and this one is what
+/// rotation needs the broker to keep. A broker without it behaves exactly as
+/// a broker from before the ledger existed.
+const LEDGER_BINDING: &str = "CLOUDFLARE_STS_API_LEDGER_KV";
+
 /// The keys in that namespace: the configuration, TOML (or JSON), and the
 /// Cedar policy.
 const CONFIG_KEY: &str = "config";
@@ -88,9 +99,16 @@ pub struct Config {
     policy: Arc<PolicyConfig>,
     /// The account tokens are minted in, and its API.
     cloudflare: CloudflareConfig,
-    /// The same namespace the policy comes from, kept open so each mint can be
-    /// recorded in it for the rotator. See [`ledger`](super::ledger).
-    ledger: KvStore,
+    /// Where each mint is recorded for the rotator, or `None` on a deployment
+    /// that hasn't opted into rotation. See [`ledger`](super::ledger).
+    ///
+    /// Absent is the normal case, and it is the whole of the opt-out: with no
+    /// binding there is no ledger, so nothing is read, nothing is written, no
+    /// request can fail for a reason that didn't exist before, and the Workers
+    /// Free plan's write allowance is untouched. Rotation is additive on this
+    /// side exactly as it is on the rotator's, where being deployed at all is
+    /// the opt-in.
+    ledger: Option<KvStore>,
 }
 
 impl Config {
@@ -104,7 +122,7 @@ impl Config {
     pub async fn load(env: &Env) -> worker::Result<Self> {
         let cloudflare = CloudflareConfig::from_env(env)?;
         let policy = load_policy(env, cloudflare.account_id()).await?;
-        let ledger = env.kv(POLICY_BINDING)?;
+        let ledger = env.kv(LEDGER_BINDING).ok();
         Ok(Self {
             policy,
             cloudflare,
@@ -122,9 +140,10 @@ impl Config {
         &self.cloudflare
     }
 
-    /// Where each mint is recorded for the rotator.
-    pub fn ledger(&self) -> &KvStore {
-        &self.ledger
+    /// Where each mint is recorded for the rotator, or `None` if this
+    /// deployment hasn't opted into rotation.
+    pub fn ledger(&self) -> Option<&KvStore> {
+        self.ledger.as_ref()
     }
 }
 
