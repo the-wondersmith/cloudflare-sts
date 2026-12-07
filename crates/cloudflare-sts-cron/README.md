@@ -251,12 +251,38 @@ One line per turn, as JSON.
 | `rotation.ledger_unstarted` | The broker has never recorded a mint, so an empty ledger says nothing. Either it has served no request yet, or it's a build that keeps no ledger. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
-| `rotation.failed` | The turn stopped. Nothing was touched. |
+| `rotation.failed` | The turn stopped, and it may have changed something first. See below. |
 
 `rotation.slot_running_out` fires on every turn including frozen and draining
 ones — those are exactly the turns where a slot quietly runs down — and it
 fires a whole rotation-runway before the token actually expires, so at normal
 settings that's days of notice.
+
+### What `rotation.failed` does and doesn't promise
+
+It does **not** mean nothing happened. It is emitted for any error anywhere in
+a turn, and a turn can fail after it has already changed something: the roll
+and the expiry update and the secret write are three separate calls, and the
+second or third can fail once the first has landed.
+
+What it does promise is that **the broker's live credential was never the
+thing touched.** Only the idle slot is ever rolled or written, and which one
+that is comes from the secret itself, so a failure part-way through leaves the
+broker authenticating with exactly what it had. In order:
+
+| Failed at | What changed | What to do |
+|---|---|---|
+| Anything before the roll | Nothing | Nothing. The next turn looks again. |
+| The roll itself | Nothing — the old value either died or didn't | Nothing. |
+| Extending the expiry, or verifying the new value | The idle slot's old value is dead. Nobody was using it, and the slot isn't in the secret | Nothing. The next turn re-prepares the slot from scratch. |
+| Writing the secret | As above; the secret still names the old active slot | Nothing. |
+| The check *after* the secret was written | The secret holds a new value, and another turn may have killed it | Read the message. It says so explicitly, and says the next flip is what repairs it. |
+
+So: self-healing in every row but the last, and the last says so in its own
+words rather than leaving you to infer it from `rotation.failed`. The one
+thing to watch regardless is `rotation.slot_running_out` — a rotation that
+keeps failing is one that has stopped preparing slots, and that is the failure
+no log line can undo once a token expires.
 
 ## Limitations
 
