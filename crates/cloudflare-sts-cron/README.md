@@ -281,11 +281,34 @@ settings that's days of notice.
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself
   leaves the marker naming the wrong slot. Nothing detects that directly —
-  there is no check that the marker is honest. What there is instead is a
-  guarantee about the cost: the slot a stale marker calls idle is the one the
-  broker is really minting from, so the ledger shows it busy, the drain check
-  refuses it every turn, and the rotation stalls until someone looks. Being
-  wrong costs a stalled rotation, not a dead credential.
+  there is no check that the marker is honest, and there cannot be one: the
+  rotator can't read a secret's value, which is the whole reason the marker
+  exists.
+
+  **While the broker is minting**, being wrong costs a stalled rotation rather
+  than a dead credential: the slot a stale marker calls idle is the one the
+  broker is really using, so the ledger shows it busy, the drain check refuses
+  it every turn, and nothing is touched until someone looks.
+
+  That qualifier is the whole of the protection, and it is worth being plain
+  about what it excludes. A broker that has minted nothing the ledger still
+  remembers — newly deployed, quiet, or idle for longer than a credential
+  lifetime plus the five minutes keys are kept — has an empty ledger, and an
+  empty ledger clears the slot the marker wrongly calls idle. The roll then
+  kills the credential the broker is holding.
+
+  A turn that completes repairs this by accident: it writes the slot it just
+  rolled into the secret, marker and all, so the broker picks up the new value
+  and the desync is gone. The harm needs the rest of the flip to fail after the
+  roll, which leaves the secret holding a value that no longer authenticates
+  and the broker unable to call Cloudflare at all, until a later turn gets all
+  the way through. `cannot_save_a_stale_marker_from_an_empty_ledger` pins it.
+
+  There is no cheap guard to add. The rotator cannot learn which token the
+  secret holds, and the slots' own `last_used_on` is no help either — a broker
+  quiet enough to empty the ledger has not used its token either, so the
+  signal is absent in exactly the case that needs it. **So: write the secret
+  through the rotator, or fix the comment when you don't.**
 
 - **The key format is written out twice**, once in each Worker, because both
   are `cdylib` and the only crate they share is the public client SDK. A reader

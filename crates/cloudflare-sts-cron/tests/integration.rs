@@ -618,9 +618,13 @@ async fn refuses_a_marker_that_names_neither_slot() {
 }
 
 /// A marker left behind by someone writing the secret by hand points at the
-/// wrong slot. Nothing detects that directly — but the slot it calls idle is
-/// the one the broker is really minting from, so the ledger shows it busy and
-/// the rotation stalls instead of killing a live credential.
+/// wrong slot. Nothing detects that directly — but *while the broker is
+/// minting*, the slot the marker calls idle is the one the credentials are
+/// coming from, so the ledger shows it busy and the rotation stalls instead of
+/// killing a live credential.
+///
+/// The qualifier is load-bearing. See the test below for what happens without
+/// it.
 #[tokio::test]
 async fn stalls_rather_than_rolling_a_live_slot_behind_a_stale_marker() {
     start().await;
@@ -643,6 +647,59 @@ async fn stalls_rather_than_rolling_a_live_slot_behind_a_stale_marker() {
         "the slot actually in use must not be rolled, whatever the marker says"
     );
     assert!(world.calls("PATCH", "secrets").is_empty());
+}
+
+/// The ledger only protects a stale marker while there is something in it.
+///
+/// A broker that hasn't minted recently — new, quiet, or idle for longer than
+/// a credential lifetime plus the five minutes the keys are kept — leaves no
+/// `child:` keys at all. The drain check then clears the slot the marker
+/// wrongly calls idle, which is the one the broker is actually holding, and
+/// the roll kills it.
+///
+/// A turn that gets all the way through heals this: it writes the slot it just
+/// rolled into the secret, and the marker with it, so the broker gets the new
+/// value and the desync is gone. The damage needs the rest of the flip to fail
+/// — here the extension does — which leaves the secret holding a value the
+/// roll has already invalidated and the broker unable to authenticate at all.
+///
+/// This is pinned rather than fixed. The rotator cannot tell which token is in
+/// the secret: Secrets Store never gives a value back, which is the whole
+/// reason the marker exists. Nor would the slots' own `last_used_on` help — a
+/// broker quiet enough to empty the ledger is by definition one that hasn't
+/// used its token either. See the limitations in the README.
+#[tokio::test]
+async fn cannot_save_a_stale_marker_from_an_empty_ledger() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        // Same hand-written secret as above: B's value, A's comment.
+        let b = world.token(SLOT_B).value;
+        world.secrets.get_mut("sec-1").expect("the secret").value = b;
+        // The flip fails after the roll, so nothing repairs the secret.
+        world.extend_fails = true;
+    }
+    // But this broker has minted nothing the ledger still remembers.
+    ledger(&[]).await;
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.calls("PUT", &format!("tokens/{SLOT_B}/value")).len(),
+        1,
+        "with nothing in the ledger the drain check clears B, and B is rolled — this is the \
+         gap, and the point of the test is that it is known"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "the failed extension stops the flip before the secret is written"
+    );
+    assert!(
+        world.bound().is_none(),
+        "so the secret is left holding a value no token has any more: the broker cannot \
+         authenticate until a later turn completes a flip"
+    );
 }
 
 /// Rolling its own token would leave the rotator holding a credential it
