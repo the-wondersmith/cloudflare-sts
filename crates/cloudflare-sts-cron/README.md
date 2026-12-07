@@ -236,11 +236,25 @@ settings that's days of notice.
   updated before the secret is written, so measuring there would start the
   clock early by exactly the stretch this is meant to cover.
 
-  That covers the published window. It does not *prove* anything, because
-  Cloudflare publishes no bound. If you need a proof rather than a margin, the
-  shape that gives one is reading the ledger through the REST API, which goes
-  to the central store instead of the edge cache — at the cost of a third
-  permission on the rotator's token. That is not what this does today.
+  That covers the published window and nothing beyond it. It does not *prove*
+  anything, because "or more" is not a bound, and because `PROPAGATION` is an
+  assumption — Cloudflare publishes no figure for Secrets Store reaching a
+  Worker's binding.
+
+  **This is an accepted limitation, not an oversight.** What it costs when it
+  fires: one R2 credential starts answering 403 before its stated expiry, and
+  whoever held it asks the broker for another. No data is lost and nothing is
+  granted that wasn't before. The bad case is a long job holding a 24h
+  credential that dies partway.
+
+  The only thing Cloudflare documents as a way out is Durable Objects — the KV
+  docs say outright that stronger consistency guarantees are what they are
+  for. Reading the ledger over the REST API instead is a plausible-sounding
+  alternative, and an earlier draft of this file asserted it would work; the
+  documentation does not actually say so. KV is described as eventually
+  consistent without qualification, and the REST API is discussed only for its
+  rate limits. Treat that route as unverified rather than as the cheap fix it
+  looks like.
 
 - **Both slots are yours to create and to replace.** The rotator never creates
   or deletes a token. If both expire, rotation is over until you rebuild them.
@@ -259,8 +273,10 @@ settings that's days of notice.
 
   Neither closes the race. What would is mutual exclusion across instances,
   and on Workers that means a Durable Object — the thing whose removal lets
-  this deploy in one apply instead of two, with no migration. That trade is
-  the open question in this design, not a settled one.
+  this deploy in one apply instead of two, with no migration. Note that this
+  is the *same* Durable Object the ledger-consistency limitation above points
+  at: the two aren't separate problems with separate fixes. That trade is the
+  open question in this design, not a settled one.
 
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself
