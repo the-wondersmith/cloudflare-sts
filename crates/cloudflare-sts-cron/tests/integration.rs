@@ -927,3 +927,111 @@ async fn alternates_between_the_two_slots() {
         "and leave the one it just left alone"
     );
 }
+
+/// An IP restriction is part of what a slot grants, so a pair where only one
+/// of them has one is a pair mid-edit. Flipping it would hand the broker a
+/// credential usable from anywhere, which is a widening nobody asked for.
+#[tokio::test]
+async fn wont_flip_to_a_slot_that_isnt_confined_the_way_the_active_one_is() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        // The operator has confined the live slot and not yet the other.
+        world.tokens.get_mut(SLOT_A).expect("slot A").condition = Some(serde_json::json!({
+            "request_ip": { "in": ["203.0.113.0/24"] }
+        }));
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_A).is_empty() && world.writes_to(SLOT_B).is_empty(),
+        "a pair confined on one side only should be left alone"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "and the secret should not have been written"
+    );
+}
+
+/// The other half: once both slots carry the same restriction, the rotation
+/// runs again — and the extension hands the restriction back rather than
+/// dropping it. Cloudflare does not document what `PUT` does with a field the
+/// body omits, so a body that omitted it would be betting an operator's IP
+/// allow-list on the answer.
+#[tokio::test]
+async fn keeps_the_ip_restriction_on_the_slot_it_extends() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        let confined = serde_json::json!({
+            "request_ip": { "in": ["203.0.113.0/24"], "not_in": ["198.51.100.7/32"] }
+        });
+        for slot in [SLOT_A, SLOT_B] {
+            world.tokens.get_mut(slot).expect("a slot").condition = Some(confined.clone());
+        }
+    }
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.bound().map(|t| t.id),
+        Some(SLOT_B.to_string()),
+        "an evenly confined pair should rotate normally"
+    );
+
+    let extend = world
+        .calls("PUT", &format!("tokens/{SLOT_B}"))
+        .into_iter()
+        .find(|call| call.body.get("expires_on").is_some())
+        .expect("the extension");
+    assert_eq!(
+        extend.body["condition"],
+        serde_json::json!({
+            "request_ip": { "in": ["203.0.113.0/24"], "not_in": ["198.51.100.7/32"] }
+        }),
+        "the extension must restate the restriction, not drop it: {}",
+        extend.body
+    );
+}
+
+/// The extension states a whole token, not one field, so whatever it states
+/// stale is what an operator editing the slot at the same time loses. The turn
+/// re-reads both slots immediately before it rolls, so a permission removed
+/// while the turn was running stays removed rather than being written back.
+#[tokio::test]
+async fn doesnt_write_back_a_grant_the_operator_removed_mid_turn() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        // Both slots lose a permission group the moment the turn reads the
+        // secret for the second time — which is the last thing it does before
+        // it rolls, and so lands between the turn's first reading and its
+        // write.
+        world.edits_both_slots_before_the_roll = Some(serde_json::json!([{
+            "id": "pol-trimmed",
+            "effect": "allow",
+            "permission_groups": [{ "id": "pg-r2-read", "name": "Workers R2 Read", "meta": {} }],
+            "resources": { "com.cloudflare.api.account.0123456789abcdef0123456789abcdef": "*" },
+        }]));
+    }
+    turn().await;
+
+    let world = world();
+    let extend = world
+        .calls("PUT", &format!("tokens/{SLOT_B}"))
+        .into_iter()
+        .find(|call| call.body.get("expires_on").is_some())
+        .expect("the extension");
+    let groups = &extend.body["policies"][0]["permission_groups"];
+    assert_eq!(
+        groups,
+        &serde_json::json!([{ "id": "pg-r2-read", "name": "Workers R2 Read", "meta": {} }]),
+        "the extension should state the trimmed policy, not the one the turn \
+         read before the edit: {}",
+        extend.body
+    );
+}

@@ -228,7 +228,7 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
         });
     }
 
-    prepare_and_flip(&api, rotation, &secret, standby, now).await
+    prepare_and_flip(&api, rotation, &secret, &active.id, standby, now).await
 }
 
 /// Rolls the idle slot, gives it a fresh lifetime, proves it works, and writes
@@ -267,6 +267,7 @@ async fn prepare_and_flip(
     api: &Api,
     rotation: &Rotation,
     secret: &Stored,
+    active: &str,
     standby: Slot,
     now: DateTime<Utc>,
 ) -> Result<Outcome, String> {
@@ -292,6 +293,36 @@ async fn prepare_and_flip(
             standby: standby.id,
             active: fresh.active_slot().unwrap_or("nothing").to_string(),
         });
+    }
+
+    // And one last look at the tokens, for the same reason the marker got one.
+    //
+    // Everything known about these two was read at the top of the turn, several
+    // calls ago, and the extension below does not ask Cloudflare to change one
+    // field — it hands over a whole token body. Whatever that body states
+    // stale is what an operator editing the slot in the meantime loses: a
+    // permission they just removed comes back, an IP range they just added
+    // goes away. Re-reading here costs two `GET`s on a path that runs once a
+    // period, and it means the body restates what the token is now rather than
+    // what it was when the turn started.
+    //
+    // Deliberately before the roll rather than after it. The window it leaves
+    // — this read until the `PUT` — is two calls wide either way, and taking
+    // the reading first keeps the new failure point on the side of the roll
+    // where failing costs nothing.
+    let standby = api.slot(&standby.id).await?;
+    let active = api.slot(active).await?;
+    if let Some(why) = divergent(&active, &standby)? {
+        // The pair was checked at the top of the turn and agreed. Finding them
+        // divergent now means the edit landed while this turn was running, and
+        // the same reasoning applies: wait for the operator to finish.
+        return Ok(Outcome::Frozen { why });
+    }
+    if !standby.is_usable() {
+        return Err(format!(
+            "slot {} stopped being usable while this turn was running, so it was not rolled",
+            standby.id
+        ));
     }
 
     let value = write_slot(api, rotation, secret, &standby, until).await?;

@@ -10,7 +10,7 @@
 //! possible at all.
 
 use chrono::{DateTime, SubsecRound, Utc};
-use cloudflare::v4::{IamTokenBase, IamTokenBody, IamTokenPolicies, IamTokenStatus};
+use cloudflare::v4::{IamCondition, IamTokenBase, IamTokenBody, IamTokenPolicies, IamTokenStatus};
 
 use crate::cloudflare::{Api, upstream};
 
@@ -29,6 +29,16 @@ pub struct Slot {
     /// what a log needs to explain why a turn did or didn't act.
     pub modified_on: Option<DateTime<Utc>>,
     policies: IamTokenPolicies,
+    /// The token's IP restrictions, exactly as Cloudflare returned them.
+    ///
+    /// Kept for two reasons, and neither is cosmetic. It goes into
+    /// [`Grants`], so tightening one slot's allow-list freezes the rotation
+    /// instead of being published around; and it goes back out in
+    /// [`expiry_body`], so an extension restates it rather than betting on
+    /// what `PUT` does with a field it wasn't given.
+    condition: Option<IamCondition>,
+    /// The token's "not valid before", same deal as `condition`.
+    not_before: Option<DateTime<Utc>>,
 }
 
 /// The grants a slot holds, in a form two slots can be compared by.
@@ -43,8 +53,18 @@ pub struct Slot {
 /// Order is thrown away too, at both levels. Nothing about a policy list
 /// means anything by its order, and two slots set up by hand have no reason
 /// to agree on it.
+///
+/// The IP restriction is part of this, because it is part of what a slot
+/// grants. A pair where only the active slot is confined to an office range
+/// is a pair where flipping would hand the broker a credential usable from
+/// anywhere — a widening the operator never asked for, and exactly the kind
+/// of half-finished edit the freeze exists to wait out.
 #[derive(Debug, Eq, PartialEq)]
-pub struct Grants(Vec<String>);
+pub struct Grants {
+    policies: Vec<String>,
+    /// The canonical form of `condition`, from [`Slot::restriction`].
+    restriction: String,
+}
 
 impl Slot {
     fn new(id: &str, base: IamTokenBase) -> Result<Self, String> {
@@ -59,6 +79,8 @@ impl Slot {
             policies: base
                 .policies
                 .ok_or_else(|| format!("tokens.get {id} returned a token with no policies"))?,
+            condition: base.condition,
+            not_before: base.not_before,
         })
     }
 
@@ -69,6 +91,40 @@ impl Slot {
     /// use, and "the field was missing" is not evidence that it is fine.
     pub fn is_usable(&self) -> bool {
         matches!(self.status, Some(IamTokenStatus::Active))
+    }
+
+    /// The slot's IP restriction, in the one form two slots can be compared
+    /// by.
+    ///
+    /// Every way of saying "unrestricted" collapses to the same string: no
+    /// `condition` at all, a `condition` with no `request_ip`, a `request_ip`
+    /// with neither list, and empty lists all mean a token nothing confines,
+    /// and a comparison that told them apart would freeze a rotation over a
+    /// difference that isn't one.
+    ///
+    /// The CIDR lists are sorted for the same reason the permission groups
+    /// are: two operators typing the same ranges in a different order have
+    /// written the same restriction.
+    fn restriction(&self) -> String {
+        let ip = self
+            .condition
+            .as_ref()
+            .and_then(|condition| condition.request_ip.as_ref());
+        let mut allowed: Vec<&str> = ip
+            .and_then(|ip| ip.r#in.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut denied: Vec<&str> = ip
+            .and_then(|ip| ip.not_in.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        allowed.sort_unstable();
+        denied.sort_unstable();
+        serde_json::json!({ "in": allowed, "not_in": denied }).to_string()
     }
 
     /// What the slot grants, for comparing against the other slot.
@@ -100,7 +156,10 @@ impl Slot {
             );
         }
         out.sort_unstable();
-        Ok(Grants(out))
+        Ok(Grants {
+            policies: out,
+            restriction: self.restriction(),
+        })
     }
 }
 
@@ -115,9 +174,21 @@ impl Slot {
 /// and `now + lifetime` has one about 999 times in 1000. So without this the
 /// rotation fails almost every time, and passes in any test whose clock
 /// happens to land on a whole second.
+///
+/// `condition` and `not_before` are restated too, and that is the point. Both
+/// are constraints an operator added to narrow a token, and Cloudflare does
+/// not document what `PUT /accounts/{id}/tokens/{id}` does with a field the
+/// body omits. Restating them is correct under either answer: if the API
+/// keeps what it isn't told, sending them back changes nothing, and if it
+/// replaces the token with the body, sending them back is the only thing
+/// that stops every extension quietly stripping an IP allow-list. They are
+/// not retyped from configuration — they are the bytes the `GET` just
+/// returned, handed straight back — so there is nothing here to get wrong.
 fn expiry_body(slot: &Slot, until: DateTime<Utc>) -> IamTokenBody {
     let mut body = IamTokenBody::new(slot.name.clone(), slot.policies.clone());
     body.expires_on = Some(until.trunc_subsecs(0));
+    body.condition = slot.condition.clone();
+    body.not_before = slot.not_before;
     body
 }
 
@@ -192,8 +263,8 @@ impl Api {
             .ok_or_else(|| format!("tokens.roll {id} returned no value"))
     }
 
-    /// Moves a slot's expiry out to `until`, restating the name and policies
-    /// it already has.
+    /// Moves a slot's expiry out to `until`, restating the name, policies,
+    /// IP restriction and "not valid before" it already has.
     ///
     /// Restating is not granting: the rule that stops a token handing out
     /// "Account API Tokens Write" is about escalation, and a policy the
@@ -201,9 +272,10 @@ impl Api {
     /// API rather than reasoned about — the same call adding a permission the
     /// target lacks is refused with `1001`.
     ///
-    /// `condition` is deliberately not sent. The API keeps one it isn't told
-    /// about, and naming it would mean reproducing an IP allow-list exactly
-    /// or silently narrowing it.
+    /// `slot` must be a reading taken moments ago, not one from the top of the
+    /// turn. The body says what the token is to become, so whatever it leaves
+    /// out or states stale is what an operator editing the token at the same
+    /// time stands to lose.
     ///
     /// # Errors
     ///
@@ -272,8 +344,8 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use cloudflare::v4::{
-        IamEffect, IamPermissionGroup, IamPolicyWithPermissionGroupsAndResources, IamResources,
-        IamResourcesTypeObjectString,
+        IamEffect, IamPermissionGroup, IamPolicyWithPermissionGroupsAndResources, IamRequestIp,
+        IamResources, IamResourcesTypeObjectString,
     };
 
     use super::*;
@@ -301,7 +373,21 @@ mod tests {
             expires_on: None,
             modified_on: None,
             policies,
+            condition: None,
+            not_before: None,
         }
+    }
+
+    /// A token confined to `allowed`, denied `denied`.
+    fn confined(allowed: &[&str], denied: &[&str]) -> Option<IamCondition> {
+        Some(IamCondition {
+            request_ip: Some(IamRequestIp {
+                r#in: (!allowed.is_empty())
+                    .then(|| allowed.iter().copied().map(str::to_string).collect()),
+                not_in: (!denied.is_empty())
+                    .then(|| denied.iter().copied().map(str::to_string).collect()),
+            }),
+        })
     }
 
     fn policy(policy_id: Option<&str>, groups: &[&str], resource: &str) -> IamTokenPolicies {
@@ -389,6 +475,116 @@ mod tests {
             serde_json::to_value(expiry_body(&slot, whole)).expect("it serializes")["expires_on"],
             serde_json::json!("2026-12-04T21:49:57Z")
         );
+    }
+
+    /// An IP restriction is part of what a slot grants. Confining the active
+    /// slot to an office range and leaving the standby open to the world is a
+    /// half-finished edit, and flipping it would widen what the broker holds
+    /// without anyone asking. The freeze has to see it.
+    #[test]
+    fn notices_an_ip_restriction_on_only_one_of_the_pair() {
+        let mut restricted = slot("a", policy(None, &["group-1"], "account"));
+        restricted.condition = confined(&["203.0.113.0/24"], &[]);
+        let open = slot("b", policy(None, &["group-1"], "account"));
+        assert_ne!(restricted.grants().unwrap(), open.grants().unwrap());
+
+        // And a denial on one side only, which narrows just as really.
+        let mut denied = slot("a", policy(None, &["group-1"], "account"));
+        denied.condition = confined(&[], &["198.51.100.7/32"]);
+        assert_ne!(denied.grants().unwrap(), open.grants().unwrap());
+
+        // Two different allow-lists are different too, even though both are
+        // restrictions: a pair mid-edit is a pair the turn must not touch.
+        let mut elsewhere = slot("b", policy(None, &["group-1"], "account"));
+        elsewhere.condition = confined(&["192.0.2.0/24"], &[]);
+        assert_ne!(restricted.grants().unwrap(), elsewhere.grants().unwrap());
+    }
+
+    /// The other half, and the one that would freeze the rotation forever if
+    /// it were wrong: every way of writing "the same restriction" has to
+    /// compare equal, including the four separate ways of saying "none".
+    #[test]
+    fn reads_the_same_restriction_written_differently_as_the_same() {
+        let same = policy(None, &["group-1"], "account");
+
+        // Order is not meaning here either.
+        let mut a = slot("a", same.clone());
+        a.condition = confined(&["203.0.113.0/24", "192.0.2.0/24"], &["198.51.100.7/32"]);
+        let mut b = slot("b", same.clone());
+        b.condition = confined(&["192.0.2.0/24", "203.0.113.0/24"], &["198.51.100.7/32"]);
+        assert_eq!(a.grants().unwrap(), b.grants().unwrap());
+
+        // Four spellings of "nothing confines this token".
+        let unconfined = [
+            None,
+            Some(IamCondition { request_ip: None }),
+            Some(IamCondition {
+                request_ip: Some(IamRequestIp {
+                    r#in: None,
+                    not_in: None,
+                }),
+            }),
+            Some(IamCondition {
+                request_ip: Some(IamRequestIp {
+                    r#in: Some(vec![]),
+                    not_in: Some(vec![]),
+                }),
+            }),
+        ];
+        let plain = slot("plain", same.clone()).grants().unwrap();
+        for condition in unconfined {
+            let mut other = slot("other", same.clone());
+            other.condition = condition;
+            assert_eq!(
+                plain,
+                other.grants().unwrap(),
+                "{:?} means unrestricted",
+                other.condition
+            );
+        }
+    }
+
+    /// Cloudflare does not document what `PUT` does with a field the body
+    /// leaves out, so an extension restates the constraints rather than
+    /// betting on it. If this body ever stops carrying them, an operator's IP
+    /// allow-list is one rotation away from being silently dropped.
+    #[test]
+    fn hands_the_tokens_own_constraints_back_when_it_extends_one() {
+        let mut slot = slot("a", policy(None, &["group-1"], "account"));
+        slot.condition = confined(&["203.0.113.0/24"], &["198.51.100.7/32"]);
+        slot.not_before = Some(DateTime::from_timestamp(1_796_000_000, 0).expect("a time"));
+
+        let wire = serde_json::to_value(expiry_body(
+            &slot,
+            DateTime::from_timestamp(1_796_420_997, 0).expect("a time"),
+        ))
+        .expect("it serializes");
+
+        assert_eq!(
+            wire["condition"],
+            serde_json::json!({
+                "request_ip": { "in": ["203.0.113.0/24"], "not_in": ["198.51.100.7/32"] }
+            }),
+        );
+        assert_eq!(
+            wire["not_before"],
+            serde_json::json!("2026-11-30T00:53:20Z")
+        );
+
+        // A token with neither says nothing about them, rather than sending a
+        // null that an API replacing the token would read as "clear it".
+        let plain = slot_without_constraints();
+        let wire = serde_json::to_value(expiry_body(
+            &plain,
+            DateTime::from_timestamp(1_796_420_997, 0).expect("a time"),
+        ))
+        .expect("it serializes");
+        assert!(wire.get("condition").is_none(), "{wire}");
+        assert!(wire.get("not_before").is_none(), "{wire}");
+    }
+
+    fn slot_without_constraints() -> Slot {
+        slot("a", policy(None, &["group-1"], "account"))
     }
 
     /// A missing status is not an active one. This is the check that stands

@@ -196,6 +196,16 @@ pub struct World {
     /// roll: another turn, further along, that got there first. The slot the
     /// turn was about to roll is now the broker's.
     pub flips_to_b_before_the_roll: bool,
+    /// Rewrite both slots' policies to this the instant the turn takes its
+    /// second look at the secret: an operator editing the pair while the turn
+    /// is already running. The turn read the slots several calls ago, and the
+    /// extension it is about to send states a whole token, so this is the edit
+    /// that a turn working from its first reading would quietly undo.
+    ///
+    /// Both slots, because a turn that re-reads them also re-checks that they
+    /// agree, and an edit to one of them alone is a freeze rather than a
+    /// rotation.
+    pub edits_both_slots_before_the_roll: Option<Value>,
     /// How many times the secrets list has been read this turn. The turn reads
     /// it once at the start and once more just before it rolls.
     pub secret_lists: usize,
@@ -551,6 +561,15 @@ async fn cloudflare(
                 secret.value = "slot-b-value".into();
                 secret.comment = Some(marker(SLOT_B));
                 secret.modified = Some(at);
+            }
+        }
+        if world.secret_lists == 2
+            && let Some(policies) = world.edits_both_slots_before_the_roll.clone()
+        {
+            for slot in [SLOT_A, SLOT_B] {
+                if let Some(token) = world.tokens.get_mut(slot) {
+                    token.policies = policies.clone();
+                }
             }
         }
         let search = query.get("search").cloned().unwrap_or_default();
