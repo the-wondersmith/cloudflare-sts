@@ -509,6 +509,17 @@ rotation. Setting `token_rotation` adds the binding in the same apply that
 creates the rotator, so the two never disagree about whether a ledger is being
 kept.
 
+**Turning rotation off and on again is safe, and needs nothing from you.** The
+module owns the `ledger:epoch` key — the marker saying how far back the
+broker's records reach — so disabling rotation destroys it along with the
+rotator. That matters because a broker without the ledger binding goes on
+minting R2 credentials and recording none of them: an epoch that survived the
+disabled interval would tell a re-enabled rotator its records were complete
+across a stretch where nothing was written, and it would roll a slot whose
+credentials from that stretch are still live. Destroying the key means
+re-enabling always starts the 24-hour warm-up over, with no threshold to tune
+and nothing to remember.
+
 Two things follow:
 
 - **A failed ledger write fails the request.** A credential the rotator can't

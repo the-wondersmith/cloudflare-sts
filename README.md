@@ -133,6 +133,12 @@ logging `rotation.ledger_warming` until it clears.
 > The rotator cannot do this for you. It sees only what is in KV, and a broker
 > that writes nothing leaves nothing to tell apart from a broker nobody is
 > calling. Only whoever performed the rollback knows it happened.
+>
+> **Turning rotation off and on again needs none of this.** That case is the
+> same hazard — the broker stops recording the moment it loses the ledger
+> binding — but the module owns `ledger:epoch`, so disabling rotation destroys
+> the key and re-enabling starts the warm-up over. Nothing to remember, and no
+> guesswork about how long the gap was.
 
 Once you have opted in, the broker writes one KV key per R2 mint, and **a
 failed write fails the request**. On the Workers Free plan that spends from the

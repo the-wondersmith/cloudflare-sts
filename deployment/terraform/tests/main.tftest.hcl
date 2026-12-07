@@ -1055,3 +1055,51 @@ run "gives_the_broker_a_ledger_when_rotation_is_on" {
     error_message = "the broker and the rotator must use the same ledger namespace"
   }
 }
+
+# The epoch key's lifetime has to match the opt-in's.
+#
+# "Records have been complete since this time" stops being true the moment the
+# broker stops recording, and turning rotation off does exactly that while
+# leaving Workers KV untouched. An epoch that survived a disabled interval
+# would tell a re-enabled rotator its records were complete across a stretch
+# where nothing was written, and it would roll a slot whose credentials from
+# that stretch are still live.
+#
+# Terraform owning the key is what makes that impossible rather than merely
+# unlikely: no gap threshold to tune, no false alarm from a broker that was
+# only down, and nothing for an operator to remember to delete.
+run "destroys_the_ledger_epoch_when_rotation_is_off" {
+  command = plan
+
+  assert {
+    condition     = length(cloudflare_workers_kv.ledger_epoch) == 0
+    error_message = "an epoch that outlives the opt-in lets a re-enabled rotator trust records that were never kept"
+  }
+}
+
+run "plants_an_unmarked_ledger_epoch_when_rotation_is_on" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "24h"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = one(cloudflare_workers_kv.ledger_epoch[*].key_name) == "ledger:epoch"
+    error_message = "the module has to own the key the broker and rotator agree on"
+  }
+
+  # Not a time. The broker turns this into one; until it does, the rotator
+  # reads a value it can't parse as "no moment to measure from" and refuses to
+  # roll — the same answer it gives for the key being absent, which is what
+  # makes the window between this create and the broker's next cron safe.
+  assert {
+    condition     = can(tonumber(one(cloudflare_workers_kv.ledger_epoch[*].value))) == false
+    error_message = "a numeric placeholder would read as a real epoch and skip the warm-up"
+  }
+}

@@ -386,6 +386,15 @@ pub async fn ledger(keys: &[String]) {
 /// has served nothing since the upgrade, or it is an older build that doesn't
 /// keep a ledger at all.
 pub async fn seed(keys: &[String], epoch: Option<i64>) {
+    seed_raw(keys, epoch.map(|at| at.to_string())).await;
+}
+
+/// The same, with the epoch key's value given verbatim.
+///
+/// For the scenarios whose point is a value that isn't a timestamp: the
+/// `unmarked` placeholder the Terraform module creates the key with, and
+/// anything else the rotator has to refuse to measure from.
+pub async fn seed_raw(keys: &[String], epoch: Option<String>) {
     let response = reqwest::Client::new()
         .post(ROTATOR)
         .json(&serde_json::json!({ "keys": keys, "epoch": epoch }))

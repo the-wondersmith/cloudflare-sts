@@ -80,6 +80,30 @@ fn ledger_keys() -> Vec<String> {
 /// test in the run shares. Without this, a test asserting that something
 /// *writes* a key can pass on a key an earlier test left behind — which is
 /// exactly how a regression in who writes the epoch would go unnoticed.
+fn kv_put(key: &str, value: &str) {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "put",
+            key,
+            value,
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    assert!(
+        out.status.success(),
+        "wrangler kv key put failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn kv_delete(key: &str) {
     let out = std::process::Command::new("wrangler")
         .args([
@@ -136,6 +160,50 @@ fn kv_text(key: &str) -> Option<String> {
 
 mod token_exchange_for_jobs {
     use super::*;
+
+    /// Terraform owns the epoch key so that disabling rotation destroys it,
+    /// which means it creates the key holding a placeholder rather than a
+    /// time. The broker is what turns that into a real epoch; if it read "the
+    /// key exists" as "the epoch is set", the placeholder would sit there
+    /// forever and the rotator — which refuses to measure from a value it
+    /// can't parse — would never roll anything again.
+    #[tokio::test]
+    async fn turns_the_placeholder_terraform_plants_into_a_real_epoch() {
+        let _t = start().await;
+        kv_put("ledger:epoch", "unmarked");
+        assert_eq!(kv_text("ledger:epoch").as_deref(), Some("unmarked"));
+
+        let before = now();
+        let res = job_token(
+            &sign(github_claims(json!({}))),
+            &[("scope", "workers-deploy")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        let epoch = kv_text("ledger:epoch").expect("an epoch");
+        let seconds: u64 = epoch
+            .parse()
+            .unwrap_or_else(|_| panic!("the placeholder should have been replaced, got {epoch:?}"));
+        assert!(
+            seconds >= before && seconds <= now() + 5,
+            "{seconds} should be about now ({before})"
+        );
+
+        // And having marked it, it is write-once again: a second exchange
+        // leaves it exactly where it is, or the warm-up would never end.
+        let res = job_token(
+            &sign(github_claims(json!({}))),
+            &[("scope", "workers-deploy")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert_eq!(
+            kv_text("ledger:epoch").as_deref(),
+            Some(epoch.as_str()),
+            "the epoch must not move once it is a real one"
+        );
+    }
 
     /// The rotator will not roll *or extend* a slot until this marker exists,
     /// and a slot that is never extended expires — which nothing can undo. So

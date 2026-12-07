@@ -111,7 +111,13 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 #[derive(serde::Deserialize)]
 struct Seed {
     keys: Vec<String>,
-    epoch: Option<i64>,
+    /// The epoch key's value, verbatim, or `None` to leave it absent.
+    ///
+    /// A string rather than a number so a scenario can seed what the Terraform
+    /// module creates the key with — the `unmarked` placeholder, which exists
+    /// so that disabling rotation can destroy the key — and prove the rotator
+    /// reads it as "no moment to measure from" rather than as an epoch.
+    epoch: Option<String>,
 }
 
 #[cfg(feature = "stand-ins")]
@@ -138,8 +144,8 @@ async fn seed_ledger(env: &Env, seed: &Seed) -> std::result::Result<(), String> 
     kv.delete("ledger:epoch")
         .await
         .map_err(|why| format!("the epoch can't be cleared: {why}"))?;
-    if let Some(epoch) = seed.epoch {
-        kv.put("ledger:epoch", epoch.to_string())
+    if let Some(epoch) = &seed.epoch {
+        kv.put("ledger:epoch", epoch.clone())
             .map_err(|why| format!("the epoch can't be written: {why}"))?
             .execute()
             .await

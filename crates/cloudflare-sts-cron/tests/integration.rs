@@ -1035,3 +1035,26 @@ async fn doesnt_write_back_a_grant_the_operator_removed_mid_turn() {
         extend.body
     );
 }
+
+/// The Terraform module creates the epoch key holding `unmarked`, so that
+/// disabling rotation can destroy it and re-enabling can start from nothing.
+/// Between that create and the broker's next cron the key exists but names no
+/// moment, and reading "there is a key" as "the records are complete" would
+/// roll a slot on the strength of a placeholder.
+#[tokio::test]
+async fn wont_roll_against_the_placeholder_terraform_creates_the_epoch_with() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed_raw(&[], Some("unmarked".into())).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "an epoch that names no moment says nothing about what is outstanding"
+    );
+    assert!(world.calls("PATCH", "secrets").is_empty());
+}

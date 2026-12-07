@@ -114,6 +114,47 @@ locals {
   }) : ""
 }
 
+# The ledger's epoch key, owned by Terraform so that it cannot outlive the
+# opt-in.
+#
+# The key says "the broker's records have been complete since this time", and
+# the rotator reads it to decide whether an empty drain listing means anything.
+# The broker writes it once and never moves it, which is right while the broker
+# is keeping a ledger — and wrong the moment it stops.
+#
+# Turning rotation off takes the ledger binding away, so the broker goes on
+# minting R2 credentials and recording none of them. Nothing in Workers KV
+# changes, so an epoch written months ago survives. Turn rotation back on and
+# the rotator finds that epoch long past its warm-up, concludes the records are
+# complete, and rolls a slot whose unrecorded credentials are still live.
+#
+# Making it a resource is what closes that, and it closes it by construction
+# rather than by a threshold: `count` destroys the key when rotation is
+# disabled, so re-enabling always starts from no epoch and the broker marks a
+# fresh one. No heuristic about how long a gap is long enough, no false alarm
+# from a broker that was merely down, and nothing for an operator to remember.
+#
+# `ignore_changes` is what lets both own it: Terraform decides whether the key
+# exists, the broker decides what it says. Without it, every apply would reset
+# the epoch to the sentinel and restart the warm-up.
+#
+# The sentinel is deliberately not a number. The rotator reads anything it
+# can't parse as "no moment to measure from" and refuses to roll, so the window
+# between Terraform creating the key and the broker's next cron marking it is
+# safe by the same rule that covers the key being absent.
+resource "cloudflare_workers_kv" "ledger_epoch" {
+  count = local.rotation ? 1 : 0
+
+  account_id   = var.account_id
+  namespace_id = cloudflare_workers_kv_namespace.policy.id
+  key_name     = "ledger:epoch"
+  value        = "unmarked"
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
+
 resource "cloudflare_worker" "rotator" {
   count = local.rotation ? 1 : 0
 

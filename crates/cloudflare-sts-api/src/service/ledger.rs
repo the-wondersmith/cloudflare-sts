@@ -130,23 +130,36 @@ const EPOCH: &str = "ledger:epoch";
 /// so the unsafe direction is closed, and the next request retries. That is
 /// the opposite of the `child:` key, whose absence is what lets a live
 /// credential be killed.
+/// Whether a value read back from [`EPOCH`] is a moment the rotator can
+/// measure from.
+///
+/// Anything that isn't a plain count of seconds is not. In particular the
+/// Terraform module creates the key holding `unmarked` when rotation is turned
+/// on, so that disabling rotation can destroy it — the broker is what turns
+/// that placeholder into a real epoch, and the rotator refuses to roll until
+/// it has. Reading "there is a key" as "there is an epoch" would leave the
+/// placeholder in place forever and stop the rotation ever starting.
+fn marked(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().parse::<u64>().is_ok())
+}
+
 pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
     let seen = kv
         .get(EPOCH)
         .text()
         .await
         .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
-    if seen.is_some() {
+    if marked(seen.as_deref()) {
         return Ok(());
     }
-    // Several requests can find it missing at once and all try to write it.
+    // Several requests can find it unmarked at once and all try to write it.
     // Workers KV takes one write per second to a given key, so under a burst
     // of first requests some of these come back refused.
     //
     // That is a race with no loser worth caring about: whoever wins writes a
     // timestamp within a second of what the others would have, and the only
     // consequence is the first rotation waiting that much longer. So a refused
-    // write is re-read rather than reported — if the key is there now, someone
+    // write is re-read rather than reported — if the key is marked now, someone
     // else established it and this request has nothing left to do.
     let put = kv
         .put(EPOCH, now.to_string())
@@ -156,7 +169,7 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
     match put {
         Ok(()) => Ok(()),
         Err(why) => match kv.get(EPOCH).text().await {
-            Ok(Some(_)) => Ok(()),
+            Ok(seen) if marked(seen.as_deref()) => Ok(()),
             _ => Err(format!("the ledger epoch can't be written: {why}")),
         },
     }

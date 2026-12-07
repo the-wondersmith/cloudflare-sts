@@ -56,18 +56,30 @@ const KIND: &str = "child";
 ///
 /// # What this key cannot tell you
 ///
-/// It says "records have been complete since this time", and it is written
-/// once and never moved. That holds as long as every broker deployed since is
-/// one that keeps a ledger. It stops holding if the broker is rolled *back* to
-/// a release older than the ledger: that build mints without recording and
-/// leaves the key alone, so a later re-upgrade finds an epoch old enough to
-/// look settled while unrecorded credentials are still live.
+/// It says "records have been complete since this time", and the broker writes
+/// it once and never moves it. That holds as long as every broker deployed
+/// since has been keeping a ledger, and the two ways that can stop being true
+/// are handled very differently.
 ///
-/// Nothing here can detect that. A broker that writes nothing is, from KV,
-/// indistinguishable from a broker nobody is calling — which is precisely the
-/// case the hourly cron write exists to serve, so the two cannot be told apart
-/// by waiting either. The remedy is out of band and documented in the README:
-/// delete `ledger:epoch` after a rollback, which restarts the wait.
+/// Turning rotation *off* takes the broker's ledger binding away, so it mints
+/// without recording while this key sits there ageing. That one is closed, and
+/// not by anything here: the Terraform module owns the key, so disabling
+/// rotation destroys it and re-enabling starts from nothing. See
+/// `cloudflare_workers_kv.ledger_epoch`.
+///
+/// Rolling the broker *back* to a release older than the ledger is not closed.
+/// That build mints without recording and leaves the key alone, so a later
+/// re-upgrade finds an epoch old enough to look settled while unrecorded
+/// credentials are still live. Nothing here can detect it: a broker that
+/// writes nothing is, from KV, indistinguishable from a broker nobody is
+/// calling — which is precisely the case the hourly cron write exists to
+/// serve, so the two cannot be told apart by waiting either. The remedy is out
+/// of band and documented in the README: delete `ledger:epoch` after a
+/// rollback, which restarts the wait.
+///
+/// A value this can't parse as a count of seconds — including the `unmarked`
+/// placeholder the module creates the key with — means the same as the key
+/// being absent: no moment to measure from, so nothing can be concluded.
 const EPOCH: &str = "ledger:epoch";
 
 /// The broker's own ceiling on `max_ttl`, which it has refused to exceed since
