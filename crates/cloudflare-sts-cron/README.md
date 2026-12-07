@@ -163,6 +163,17 @@ period. Now it rolls as soon as the ledger says nothing is outstanding.
   $5/million, which is noise. If the free-tier cap ever bites, the fix is to
   bucket the keys by rounding expiry up to a few minutes, making writes
   proportional to time rather than to traffic.
+- The rotator spends from a **separate** Free-plan quota: **1,000 list
+  requests a day**, and each page of a drain check is one of them. A turn only
+  lists once it is past the barrier and due, so at the 30m default that is
+  about 48 drains a day and a page or two each — far inside the limit, and in
+  any case a broker with enough keys to need many pages has already hit the
+  1,000-write cap above. It is worth knowing about only if you set `every`
+  very low: at `every = "1m"` roughly half the turns reach a drain, which is
+  some 720 list requests a day before paging. Exceeding the quota makes
+  further lists fail, and a failed list fails the whole turn with
+  `rotation.failed` — nothing is rolled on a drain check that didn't answer.
+  One more reason the 15m floor is defaulted on.
 
 ## Settings
 
