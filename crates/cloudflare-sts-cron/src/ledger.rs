@@ -53,6 +53,21 @@ const KIND: &str = "child";
 ///
 /// Must match `ledger::EPOCH` in the broker, which is pinned on both sides by
 /// a test for the same reason the `child:` format is.
+///
+/// # What this key cannot tell you
+///
+/// It says "records have been complete since this time", and it is written
+/// once and never moved. That holds as long as every broker deployed since is
+/// one that keeps a ledger. It stops holding if the broker is rolled *back* to
+/// a release older than the ledger: that build mints without recording and
+/// leaves the key alone, so a later re-upgrade finds an epoch old enough to
+/// look settled while unrecorded credentials are still live.
+///
+/// Nothing here can detect that. A broker that writes nothing is, from KV,
+/// indistinguishable from a broker nobody is calling — which is precisely the
+/// case the hourly cron write exists to serve, so the two cannot be told apart
+/// by waiting either. The remedy is out of band and documented in the README:
+/// delete `ledger:epoch` after a rollback, which restarts the wait.
 const EPOCH: &str = "ledger:epoch";
 
 /// The broker's own ceiling on `max_ttl`, which it has refused to exceed since

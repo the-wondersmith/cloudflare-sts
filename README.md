@@ -105,6 +105,25 @@ room for a request that was still running on the previous version. Enabling
 rotation immediately after an upgrade is safe; the first rotation just waits,
 logging `rotation.ledger_warming` until it clears.
 
+> [!IMPORTANT]
+> **If you roll the broker back to a release older than the ledger, delete the
+> key before upgrading again.**
+>
+> ```sh
+> npx wrangler kv key delete --namespace-id <the ledger namespace> ledger:epoch
+> ```
+>
+> `ledger:epoch` says "records have been complete since this time", and a
+> broker that predates the ledger records nothing while leaving the key where
+> it is. Re-upgrade and the key is old enough to look settled, so the rotator
+> rolls while credentials minted during the rollback are still live — and
+> rolling kills them. Deleting it restarts the 24-hour wait, which is what the
+> rollback actually cost.
+>
+> The rotator cannot do this for you. It sees only what is in KV, and a broker
+> that writes nothing leaves nothing to tell apart from a broker nobody is
+> calling. Only whoever performed the rollback knows it happened.
+
 Whether or not you use rotation: the broker from this release writes one KV key
 per R2 mint, and **a failed write fails the request**. On the Workers Free plan
 that spends from the 1,000-writes-a-day allowance, capping the broker at 1,000
