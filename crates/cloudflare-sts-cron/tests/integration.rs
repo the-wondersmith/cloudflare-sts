@@ -449,6 +449,82 @@ async fn flips_once_the_write_is_old_enough_to_have_reached_the_broker() {
     );
 }
 
+/// The broker keeps each ledger key for five minutes past its credential's
+/// deadline, so a busy one leaves a pile of expired keys sitting in front of
+/// the live ones — more than a single page of them, at any real rate. Stopping
+/// at the end of page one and refusing to conclude anything would stall the
+/// rotation on exactly the deployments that rotate most, so the listing is
+/// followed past them.
+#[tokio::test]
+async fn pages_past_expired_keys_to_find_the_live_one() {
+    start().await;
+    world().ready(now() - 2 * HOUR);
+
+    // A page and a half of keys that have already expired, then one that
+    // hasn't. Only the last one is an answer.
+    let mut keys: Vec<String> = (0..1500)
+        .map(|n| ledger_key(SLOT_B, now() - 300 + n % 60, &format!("expired-{n:04}")))
+        .collect();
+    keys.push(ledger_key(SLOT_B, now() + HOUR, "still-live"));
+    ledger(&keys).await;
+
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty() && world.calls("PATCH", "secrets").is_empty(),
+        "a live credential on the second page still has to stop the roll"
+    );
+}
+
+/// And the other way: a pile of expired keys and nothing live behind them is
+/// a drained slot, not an unreadable ledger.
+#[tokio::test]
+async fn pages_past_expired_keys_to_find_nothing() {
+    start().await;
+    world().ready(now() - 2 * HOUR);
+
+    let keys: Vec<String> = (0..1500)
+        .map(|n| ledger_key(SLOT_B, now() - 300 + n % 60, &format!("expired-{n:04}")))
+        .collect();
+    ledger(&keys).await;
+
+    turn().await;
+
+    assert_eq!(
+        world().bound().map(|t| t.id),
+        Some(SLOT_B.to_string()),
+        "every key had expired, however many pages they took: the slot is clear"
+    );
+}
+
+/// The drain check happens several calls before the roll. If another turn
+/// flips in between, the slot this one is about to roll is the one the broker
+/// has just been handed — and may already have minted from, which no listing
+/// can show yet. The marker is read once more, immediately before anything is
+/// destroyed, and a turn that has been overtaken leaves well alone.
+#[tokio::test]
+async fn leaves_the_slot_alone_when_another_turn_flipped_first() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        // The other turn got there first: the secret already holds B.
+        world.flips_to_b_before_the_roll = true;
+    }
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "the slot the other turn just published must not be rolled"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "and nothing should be written over it"
+    );
+}
+
 /// The expiry has to be out before the value goes in: a secret holding a
 /// credential that expires in an hour is worse than one holding the old one.
 #[tokio::test]

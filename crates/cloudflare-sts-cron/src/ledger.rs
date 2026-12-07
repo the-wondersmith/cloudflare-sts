@@ -59,6 +59,17 @@ const WIDTH: usize = 10;
 /// page costs nothing extra in the normal case.
 const PAGE: u64 = 1000;
 
+/// How many pages of entirely-expired keys to walk before giving up.
+///
+/// There has to be a limit — a turn has a budget of subrequests and a wall
+/// clock — but it has to be well clear of what a busy broker legitimately
+/// leaves behind. The broker keeps each key for five minutes past the
+/// credential's deadline, so the expired keys sitting in front of the live
+/// ones are everything it minted in that window: at a thousand per page, this
+/// covers twenty thousand of them, or better than sixty mints a second
+/// sustained. Past that, saying so is better than guessing.
+const MAX_PAGES: usize = 20;
+
 /// What the ledger says about a slot.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Drain {
@@ -117,6 +128,14 @@ fn expires_at(key: &str, prefix: &str) -> Option<u64> {
 /// Whether anything the slot minted is still live, as of `now` (seconds since
 /// the epoch).
 ///
+/// Walks the listing in expiry order and stops at the first key that hasn't
+/// expired, which is almost always on the first page. Expired keys in front of
+/// it are skipped rather than taken as an answer: the broker keeps each key
+/// for five minutes past its credential's deadline, so a busy one can
+/// legitimately leave more than a page of them sitting ahead of the live ones.
+/// Refusing to page past them would stall the rotation on exactly the
+/// deployments that rotate most.
+///
 /// # Errors
 ///
 /// That the namespace couldn't be listed. A ledger that answered but said
@@ -124,39 +143,56 @@ fn expires_at(key: &str, prefix: &str) -> Option<u64> {
 /// a conclusion about the slot, not a failure to ask.
 pub async fn drain(ledger: &KvStore, slot: &str, now: u64) -> Result<Drain, String> {
     let prefix = prefix(slot);
-    let listed = ledger
-        .list()
-        .prefix(prefix.clone())
-        .limit(PAGE)
-        .execute()
-        .await
-        .map_err(|why| format!("the mint ledger can't be listed: {why}"))?;
+    let mut cursor: Option<String> = None;
 
-    for key in &listed.keys {
-        let Some(expires) = expires_at(&key.name, &prefix) else {
-            return Ok(Drain::Unreadable {
-                why: format!("{} isn't shaped like a ledger key", key.name),
-            });
-        };
-        if expires > now {
-            // Ascending by expiry, so this is the soonest live one and
-            // everything after it lives at least as long. Nothing else in the
-            // listing can change the answer.
-            return Ok(Drain::Live { until: expires });
+    for _ in 0..MAX_PAGES {
+        let mut listing = ledger.list().prefix(prefix.clone()).limit(PAGE);
+        if let Some(from) = cursor {
+            listing = listing.cursor(from);
         }
-        // Expired, and Cloudflare hasn't purged it yet. Keep looking.
+        let listed = listing
+            .execute()
+            .await
+            .map_err(|why| format!("the mint ledger can't be listed: {why}"))?;
+
+        for key in &listed.keys {
+            let Some(expires) = expires_at(&key.name, &prefix) else {
+                return Ok(Drain::Unreadable {
+                    why: format!("{} isn't shaped like a ledger key", key.name),
+                });
+            };
+            if expires > now {
+                // Ascending by expiry, so this is the soonest live one and
+                // everything after it lives at least as long. Nothing else in
+                // the listing can change the answer.
+                return Ok(Drain::Live { until: expires });
+            }
+            // Expired, and Cloudflare hasn't purged it yet. Keep looking.
+        }
+
+        if listed.list_complete {
+            return Ok(Drain::Clear);
+        }
+        // More to come, and everything so far had expired. Follow the cursor.
+        match listed.cursor {
+            Some(next) => cursor = Some(next),
+            // Not complete and nowhere to go: the listing can't be finished,
+            // so nothing can be concluded from it.
+            None => {
+                return Ok(Drain::Unreadable {
+                    why: "the ledger said there was more and then gave no cursor".to_string(),
+                });
+            }
+        }
     }
 
-    if listed.list_complete {
-        return Ok(Drain::Clear);
-    }
-    // Every key on this page had expired and there are more pages. Those hold
-    // later expiries still, so one of them may well be live — "clear" is not
-    // something this can say. In practice it never gets here: expired keys
-    // leave a listing within a second or so, so a full page of them means
-    // something is wrong with the ledger rather than with the slot.
+    // Fail closed. "Clear" is the one answer that lets a token be rolled, and
+    // a listing this never reached the end of cannot support it.
     Ok(Drain::Unreadable {
-        why: format!("more than {PAGE} keys for this slot had all expired"),
+        why: format!(
+            "more than {} keys for this slot had all expired",
+            MAX_PAGES as u64 * PAGE
+        ),
     })
 }
 

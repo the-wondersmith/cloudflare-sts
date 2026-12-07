@@ -129,6 +129,12 @@ everything the rotator needs is in the name. Expiry is zero-padded so that KV's
 lexicographic key order is also expiry order, which lets the rotator stop at the
 first key that hasn't expired instead of reading the whole listing.
 
+Keys are kept for five minutes past their deadline, so there can be a lot of
+expired ones sitting in front of the live ones on a busy broker — more than a
+single page. The rotator follows the listing past them rather than concluding
+anything from one page, and gives up only after twenty, which is better than
+sixty mints a second sustained.
+
 The mint ID only makes the key unique. It's also on the broker's `r2.issued` log
 line, so you can tie a key that's holding up a rotation back to the request that
 made it. No part of a credential goes in a key name — names come back from
@@ -201,6 +207,7 @@ One line per turn, as JSON.
 | `rotation.waiting` | Not due yet. |
 | `rotation.draining` | Due, but the idle slot still has credentials outstanding. Normal. |
 | `rotation.frozen` | The two slots don't grant the same things. Nothing was touched. Clears itself. |
+| `rotation.superseded` | Another turn flipped while this one was deciding, so it left the slot alone. Normal when two turns overlap. |
 | `rotation.handover_undated` | The store didn't say when the secret was last written, so the barrier is measured from the slot token instead, which runs early. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
@@ -238,19 +245,22 @@ settings that's days of notice.
 - **Both slots are yours to create and to replace.** The rotator never creates
   or deletes a token. If both expire, rotation is over until you rebuild them.
 
-- **Nothing serializes turns.** Two turns at once would both prepare the same
-  slot, and the loser's write would put a value into the secret that the
-  winner's roll had already killed — leaving the broker unable to
-  authenticate until the next flip repairs it.
+- **Nothing serializes turns.** Two turns at once can both decide to prepare
+  the same slot. The dangerous version is not the write — it's the *roll*: if
+  the other turn publishes that slot first and the broker mints from it, the
+  roll revokes those credentials, and no listing can show them yet.
 
-  The turn checks the value again after writing it, so this is caught and
-  logged rather than silent. It deliberately does **not** roll again to fix
-  the secret: by then the winner's value has been the broker's for however
-  long the race took, and the broker may have minted R2 credentials from that
-  very slot. Rolling it would revoke them permanently, and the ledger can't
-  rule it out — those mints are seconds old, and KV takes up to a minute to
-  show them. A broker that fails until the next flip is recoverable; a revoked
-  credential is not.
+  Two things narrow it. The marker is read once more immediately before
+  anything is destroyed, so a turn that has been overtaken leaves well alone
+  and logs `rotation.superseded`. And the value is checked again after the
+  write, so a turn whose write was already dead says so instead of leaving the
+  broker quietly broken — it stops there rather than rolling again, because by
+  then the slot may be the broker's.
+
+  Neither closes the race. What would is mutual exclusion across instances,
+  and on Workers that means a Durable Object — the thing whose removal lets
+  this deploy in one apply instead of two, with no migration. That trade is
+  the open question in this design, not a settled one.
 
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself

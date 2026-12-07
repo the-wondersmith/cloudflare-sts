@@ -105,17 +105,33 @@ async fn seed_ledger(env: &Env, keys: &[String]) -> std::result::Result<(), Stri
     let kv = env
         .kv("CLOUDFLARE_STS_CRON_LEDGER_KV")
         .map_err(|why| format!("no ledger binding: {why}"))?;
+    let mut cursor: Option<String> = None;
 
-    let listed = kv
-        .list()
-        .prefix("child:".to_string())
-        .execute()
-        .await
-        .map_err(|why| format!("the ledger can't be listed: {why}"))?;
-    for key in listed.keys {
-        kv.delete(&key.name)
+    // Cleared a page at a time, following the cursor. A single `list` caps out
+    // at a thousand keys, and a scenario that seeds more than that — the ones
+    // covering the rotator paging past expired entries — would otherwise leave
+    // the remainder behind for whichever test ran next.
+    loop {
+        let mut listing = kv.list().prefix("child:".to_string());
+        if let Some(from) = cursor.take() {
+            listing = listing.cursor(from);
+        }
+        let listed = listing
+            .execute()
             .await
-            .map_err(|why| format!("{} can't be cleared: {why}", key.name))?;
+            .map_err(|why| format!("the ledger can't be listed: {why}"))?;
+        for key in listed.keys {
+            kv.delete(&key.name)
+                .await
+                .map_err(|why| format!("{} can't be cleared: {why}", key.name))?;
+        }
+        if listed.list_complete {
+            break;
+        }
+        cursor = listed.cursor;
+        if cursor.is_none() {
+            break;
+        }
     }
 
     for key in keys {

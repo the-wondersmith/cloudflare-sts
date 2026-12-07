@@ -77,6 +77,10 @@ pub enum Outcome {
     Draining { standby: String, state: Drain },
     /// The two slots don't grant the same things. Nothing was touched.
     Frozen { why: String },
+    /// Another turn flipped while this one was deciding, so the slot this was
+    /// about to roll is the one the broker has just been given. Nothing was
+    /// touched.
+    Superseded { standby: String, active: String },
 }
 
 impl std::fmt::Display for Outcome {
@@ -92,6 +96,10 @@ impl std::fmt::Display for Outcome {
             }
             Self::Draining { standby, state } => write!(f, "{standby} is {state}"),
             Self::Frozen { why } => write!(f, "frozen: {why}"),
+            Self::Superseded { standby, active } => write!(
+                f,
+                "another turn made {active} active while this one was preparing {standby}"
+            ),
         }
     }
 }
@@ -245,6 +253,29 @@ async fn prepare_and_flip(
     now: DateTime<Utc>,
 ) -> Result<Outcome, String> {
     let until = now + TimeDelta::milliseconds(rotation.lifetime as i64);
+
+    // One last look at the marker before anything is destroyed.
+    //
+    // The drain check happened several calls ago. If another turn has flipped
+    // in the meantime, the slot about to be rolled is the one it just gave the
+    // broker — and the broker may already have minted from it, which no
+    // listing can show yet. Rolling would revoke those credentials.
+    //
+    // This does not close that race; it narrows it from the whole turn to the
+    // gap between this read and the roll below. Closing it needs mutual
+    // exclusion across instances, which on Workers means a Durable Object —
+    // the thing whose removal lets this deploy in one apply. See the README.
+    let fresh = api
+        .find_secret(&rotation.target.store_id, &secret.name)
+        .await?
+        .ok_or_else(|| format!("the secret {} has gone", secret.name))?;
+    if fresh.active_slot() != secret.active_slot() {
+        return Ok(Outcome::Superseded {
+            standby: standby.id,
+            active: fresh.active_slot().unwrap_or("nothing").to_string(),
+        });
+    }
+
     let value = write_slot(api, rotation, secret, &standby, until).await?;
 
     // What the broker will actually get when it next reads the secret. Every
@@ -426,5 +457,10 @@ pub fn report(outcome: &Outcome) {
             other => warn!(event = "rotation.ledger_unreadable", slot = %standby, state = %other),
         },
         Outcome::Frozen { why } => warn!(event = "rotation.frozen", message = %why),
+        // Not a fault: two turns ran at once and this one noticed in time to
+        // leave the other's work alone. The next turn carries on from it.
+        Outcome::Superseded { standby, active } => {
+            info!(event = "rotation.superseded", slot = %standby, active = %active);
+        }
     }
 }

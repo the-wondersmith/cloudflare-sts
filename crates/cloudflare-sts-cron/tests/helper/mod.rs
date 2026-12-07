@@ -192,6 +192,13 @@ pub struct World {
     /// wrong afterwards — only the value is dead — which is why the rotator
     /// has to go back and check.
     pub steals_the_value_after: usize,
+    /// Publish slot B from under the turn, between its drain check and its
+    /// roll: another turn, further along, that got there first. The slot the
+    /// turn was about to roll is now the broker's.
+    pub flips_to_b_before_the_roll: bool,
+    /// How many times the secrets list has been read this turn. The turn reads
+    /// it once at the start and once more just before it rolls.
+    pub secret_lists: usize,
     /// How many values the stand-in has rolled, for unique ones.
     pub rolled: usize,
 }
@@ -520,6 +527,20 @@ async fn cloudflare(
     // GET /secrets_store/stores/{store}/secrets — by name.
     let secrets_path = format!("{acct}/secrets_store/stores/{STORE_ID}/secrets");
     if method == Method::GET && path == secrets_path {
+        world.secret_lists += 1;
+        // The other turn's flip lands between this turn's drain check and its
+        // roll, which is exactly the window the second read exists to close.
+        if world.flips_to_b_before_the_roll && world.secret_lists == 2 {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or_default();
+            if let Some(secret) = world.secrets.values_mut().next() {
+                secret.value = "slot-b-value".into();
+                secret.comment = Some(marker(SLOT_B));
+                secret.modified = Some(at);
+            }
+        }
         let search = query.get("search").cloned().unwrap_or_default();
         let found: Vec<Value> = world
             .secrets
