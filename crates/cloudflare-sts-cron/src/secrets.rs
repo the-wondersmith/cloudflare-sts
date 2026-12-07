@@ -213,6 +213,16 @@ impl Api {
     /// back with is left unnamed, which is the only thing that can't make
     /// them worse.
     ///
+    /// # `secret` must be a reading taken moments ago
+    ///
+    /// Not the one from the top of the turn. Because the scopes are named
+    /// back, this call states them — so it writes whatever it was handed,
+    /// including scopes an operator narrowed while the turn was running. The
+    /// same contract [`Api::extend`](crate::cloudflare::Api) has, for the same
+    /// reason, and the two are the only whole-object writes in the rotator: a
+    /// caller passing an older snapshot to either is silently undoing whatever
+    /// changed in between.
+    ///
     /// # Errors
     ///
     /// [`NotWritten`], which says whether Cloudflare refused the write or
