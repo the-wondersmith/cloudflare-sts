@@ -92,19 +92,49 @@ fn kv_text(key: &str) -> Option<String> {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("wrangler should be on PATH: tests/run.sh uses it too");
-    out.status.success().then(|| {
-        // Wrangler prints a banner first; the value is the last non-empty line.
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .rfind(|l| !l.trim().is_empty())
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    })
+    // Wrangler prints a banner first; the value is the last non-empty line.
+    // And a key that isn't there is *not* an error to it: it prints "Value not
+    // found" and exits 0, so without this check an absent key reads back as
+    // the string "Value not found" and every assertion on it passes vacuously.
+    let value = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    (out.status.success() && value != "Value not found").then_some(value)
 }
 
 mod token_exchange_for_jobs {
     use super::*;
+
+    /// The rotator will not roll *or extend* a slot until this marker exists,
+    /// and a slot that is never extended expires — which nothing can undo. So
+    /// a deployment whose profiles mint no R2 credentials still has to write
+    /// it, or enabling rotation there destroys both slots within `lifetime`.
+    ///
+    /// This request issues a Cloudflare token and touches no bucket, which is
+    /// exactly the path that used to leave the marker unwritten.
+    #[tokio::test]
+    async fn marks_the_epoch_without_ever_minting_an_r2_credential() {
+        let _t = start().await;
+        let res = job_token(
+            &sign(github_claims(json!({}))),
+            &[("scope", "workers-deploy")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert!(
+            r2_bodies().is_empty(),
+            "this scope should mint no R2 credentials: {:?}",
+            r2_bodies()
+        );
+        assert!(
+            kv_text("ledger:epoch").is_some(),
+            "a token-only deployment must still say when its ledger starts, or \
+             rotation stalls there for good"
+        );
+    }
 
     #[tokio::test]
     async fn mints_a_scoped_expiring_token() {

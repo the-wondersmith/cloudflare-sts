@@ -124,26 +124,42 @@ const EPOCH: &str = "ledger:epoch";
 ///
 /// # Errors
 ///
-/// That Workers KV refused the read or the write. The caller fails the mint,
-/// exactly as it does for the `child:` key, because a ledger whose epoch is
-/// missing is one the rotator will refuse to act on at all.
+/// That Workers KV refused the read, or refused the write and the key still
+/// isn't there. The caller logs this and carries on rather than failing the
+/// request: an absent marker already stops the rotator from rolling anything,
+/// so the unsafe direction is closed, and the next request retries. That is
+/// the opposite of the `child:` key, whose absence is what lets a live
+/// credential be killed.
 pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
     let seen = kv
         .get(EPOCH)
         .text()
         .await
         .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
-    if seen.is_none() {
-        // A racing isolate may write this too. Both carry near-identical
-        // timestamps and the later one only defers the first rotation by the
-        // difference, so there is nothing to coordinate.
-        kv.put(EPOCH, now.to_string())
-            .map_err(|why| format!("the ledger epoch can't be written: {why}"))?
-            .execute()
-            .await
-            .map_err(|why| format!("the ledger epoch can't be written: {why}"))?;
+    if seen.is_some() {
+        return Ok(());
     }
-    Ok(())
+    // Several requests can find it missing at once and all try to write it.
+    // Workers KV takes one write per second to a given key, so under a burst
+    // of first requests some of these come back refused.
+    //
+    // That is a race with no loser worth caring about: whoever wins writes a
+    // timestamp within a second of what the others would have, and the only
+    // consequence is the first rotation waiting that much longer. So a refused
+    // write is re-read rather than reported — if the key is there now, someone
+    // else established it and this request has nothing left to do.
+    let put = kv
+        .put(EPOCH, now.to_string())
+        .map_err(|why| format!("the ledger epoch can't be written: {why}"))?
+        .execute()
+        .await;
+    match put {
+        Ok(()) => Ok(()),
+        Err(why) => match kv.get(EPOCH).text().await {
+            Ok(Some(_)) => Ok(()),
+            _ => Err(format!("the ledger epoch can't be written: {why}")),
+        },
+    }
 }
 
 /// An opaque ID that makes one mint's key distinct from another's in the same
@@ -203,9 +219,6 @@ pub async fn record(
     mint: &str,
     now: u64,
 ) -> Result<(), String> {
-    // Before the child key, so the ledger never holds a record without the
-    // epoch that says how far back its records go.
-    mark_epoch(kv, now).await?;
     let expires_at = expires_at(ttl, now);
     // The credential's own expiry, plus slack, but never so soon that KV
     // refuses it outright. A very short-lived credential would otherwise be

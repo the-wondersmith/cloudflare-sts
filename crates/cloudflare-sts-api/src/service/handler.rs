@@ -211,6 +211,26 @@ impl TokenServiceHandler {
 
         let cloudflare = self.cloudflare().await?;
         let now = Date::now().as_millis() / 1000;
+
+        // The marker saying how far back the ledger's records go, written by
+        // whichever request gets there first.
+        //
+        // Here rather than beside the mint below, and that placement is the
+        // point: a deployment whose profiles issue only Cloudflare tokens or
+        // Access credentials never enters the bucket branch at all. Leaving it
+        // unwritten would park the rotator in its warm-up for good — and since
+        // a slot is given its new expiry in the same step it is rolled, the
+        // slots would not merely stop rotating, they would expire, which
+        // nothing can undo.
+        //
+        // Deliberately not fatal, unlike the per-mint key. A missing marker
+        // makes the rotator refuse to roll, which is the safe direction, and
+        // the next request tries again. Failing a caller's request to protect
+        // a condition that is already fail-safe would trade an outage for
+        // nothing.
+        if let Err(why) = ledger::mark_epoch(self.config.ledger(), now).await {
+            warn!(event = "ledger.epoch_unwritten", message = %why);
+        }
         // In whole seconds, which is what the tokens API takes.
         let expires_on = DateTime::from_timestamp((now + ttl / 1000) as i64, 0).unwrap_or_default();
 
