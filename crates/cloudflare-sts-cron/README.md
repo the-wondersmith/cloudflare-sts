@@ -288,10 +288,12 @@ settings that's days of notice.
   That leaves it live only for `every` of 1, 2, 3, 4, 5, 6, 10 or 12 minutes
   — the divisors of an hour below fifteen — and only then if a turn hangs for
   longer than the whole period, against an API it normally finishes with in
-  seconds. **If you set `every` below 15m, that is the trade you are making**,
-  and it is worth knowing that such a setting buys very little: the drain
-  check and the two-minute barrier already hold the real rotation rate well
-  above it.
+  seconds. The Terraform module refuses those periods unless
+  `token_rotation.accept_overlapping_turns` is set, so reaching this race
+  takes saying so. Check first that a shorter period buys anything: the rate
+  that actually happens is the longer of `every`, your longest `max_ttl`, and
+  the two-minute barrier, so it does nothing at all unless your credentials
+  are short-lived too.
 
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself

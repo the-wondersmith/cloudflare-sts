@@ -939,3 +939,45 @@ run "rejects_a_period_that_isnt_whole_minutes" {
 
   expect_failures = [cloudflare_worker_version.rotator]
 }
+
+# A Cron Trigger invocation is capped at fifteen minutes of wall time, so at
+# 15m and above a second turn cannot start while the first is still alive and
+# two turns can never overlap. Below that they can, and an overtaken turn can
+# roll a slot the other one has already published. 10m is a period a cron can
+# name, so this fails on the overlap guard alone rather than on the cron one.
+run "rejects_a_period_short_enough_for_turns_to_overlap" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "10m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+# Refused by default, not forbidden: a short `max_ttl` makes a sub-15m period
+# a real setting rather than a pointless one, so the guard asks for the risk
+# to be stated instead of ruling it out.
+run "allows_a_short_period_when_the_overlap_is_accepted" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                    = "10m"
+      lifetime                 = "7d"
+      accept_overlapping_turns = true
+      slots                    = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret     = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "7,17,27,37,47,57 * * * *"
+    error_message = "the acknowledged short period should plan, and still generate its own cron"
+  }
+}

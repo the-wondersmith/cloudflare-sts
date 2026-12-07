@@ -162,6 +162,20 @@ resource "cloudflare_worker_version" "rotator" {
       error_message = "token_rotation.every must be a whole number of minutes dividing an hour (1m, 2m, 5m, 10m, 15m, 20m, 30m) or of hours dividing a day (1h, 2h, 3h, 4h, 6h, 8h, 12h, 24h). The cron trigger is generated from it, so the rotation can only run on a period a cron can name."
     }
 
+    # Nothing serializes rotation turns, so two can in principle run at once
+    # and the second's roll can revoke credentials the first just published.
+    # What rules that out is the platform rather than this module: a Cron
+    # Trigger invocation is capped at fifteen minutes of wall time, so a
+    # second turn cannot start while the first is still alive unless the
+    # period is shorter than that cap.
+    #
+    # `||` is safe here where it isn't in variables.tf: this resource only
+    # exists when rotation is set, so neither side can reach a null.
+    precondition {
+      condition     = local.rotation_every_seconds >= 900 || var.token_rotation.accept_overlapping_turns
+      error_message = "token_rotation.every below 15m lets two rotation turns overlap, and a turn that is overtaken can roll a slot the other one has already published, revoking live R2 credentials. A Cron Trigger invocation is capped at 15 minutes, which is what keeps turns apart at 15m and above. Set token_rotation.accept_overlapping_turns = true to take that risk deliberately — but check first that a shorter period buys anything, since the real rotation rate is already the longer of every, your longest max_ttl, and the two-minute ledger barrier."
+    }
+
     # The failure this guards is the one nothing can repair: an expired token
     # answers "Token not found" to every write, so a slot that lapses means
     # building both of them again by hand.

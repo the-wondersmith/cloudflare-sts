@@ -376,7 +376,7 @@ worker-build --release
 | `checksums_sha256` | no | `null` | Expected SHA-256 of the release's `SHA256SUMS`. |
 | `worker_name` | no | `cloudflare-sts-api` | Worker script name. |
 | `worker_compatibility_date` | no | `2026-08-15` | Workers compatibility date. |
-| `token_rotation` | no | `null` | Roll the broker's Cloudflare token, with a second cron-only Worker. `{ every?, lifetime?, slots, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
+| `token_rotation` | no | `null` | Roll the broker's Cloudflare token, with a second cron-only Worker. `{ every?, lifetime?, accept_overlapping_turns?, slots, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
 | `rotator_worker_name` | no | `cloudflare-sts-cron` | Worker script name for the rotator. |
 | `rotator_worker_dir` | no | the same build directory under `cloudflare-sts-cron` | A local build of the rotator to deploy instead of a release. |
 
@@ -516,7 +516,8 @@ Two things follow:
 Mirrored from the rotator's own guardrails, so a bad setting is a plan error
 rather than a Worker that refuses its settings an hour later:
 
-- `every` at least `1m`.
+- `every` at least `1m`, and at least `15m` unless
+  `accept_overlapping_turns` is set.
 - `lifetime` more than `2 × (every + 24h) + 5m`, and at most `365d`.
 - `slots.a` and `slots.b` are token IDs, and are not the same token.
 
@@ -534,6 +535,36 @@ revived** — `PUT` answers `Token not found` while `GET` still describes it —
 both would have to be built again by hand.
 
 The error message names a duration that would have worked.
+
+### The 15-minute floor, and how to go below it
+
+Nothing serializes rotation turns. Two running at once can both decide to
+prepare the same slot, and the dangerous part is the *roll*: if the other turn
+published that slot first and the broker has minted from it, the roll revokes
+those credentials.
+
+What rules that out is the platform, not this module. A Cron Trigger
+invocation is capped at **fifteen minutes of wall time** — the runtime ends
+the turn there whatever it was doing — so a second turn cannot start while the
+first is still alive. At `every` of 15m or more, including the 30m default,
+two turns never overlap and the race is unreachable rather than merely narrow.
+
+Below fifteen minutes it is reachable again, so the module refuses the plan
+unless you say you know:
+
+```hcl
+token_rotation = {
+  every                    = "10m"
+  accept_overlapping_turns = true
+  # ...
+}
+```
+
+Check first that it buys anything. The rate that actually happens is the
+longer of `every`, your longest `max_ttl`, and the two-minute ledger barrier,
+so a shorter `every` does nothing at all unless your credentials are
+short-lived too. Where it is a real setting — a small `max_ttl` and a genuine
+need to roll faster — this is how to ask for it.
 
 ### `every` is the cron
 

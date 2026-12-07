@@ -128,8 +128,9 @@ variable "worker_compatibility_date" {
 
 variable "token_rotation" {
   type = object({
-    every    = optional(string, "30m")
-    lifetime = optional(string, "7d")
+    every                    = optional(string, "30m")
+    lifetime                 = optional(string, "7d")
+    accept_overlapping_turns = optional(bool, false)
     slots = object({
       a = string
       b = string
@@ -149,6 +150,8 @@ variable "token_rotation" {
     `every` is a floor on how often the active slot is replaced, not a promise. A slot can only be rolled once every R2 credential it fathered has expired, which takes up to the longest `max_ttl` in your policy, so the period that actually happens is the longer of the two. Setting `every` below that is a way of saying "as often as draining allows".
 
     `lifetime` is how long each slot is given when it is prepared. It is not the leak-healing knob — a leaked value dies when its slot is next rolled, whatever this is — it is how long the rotator may be *dead* before a slot expires. An expired token cannot be revived, and both slots would have to be replaced by hand, so leave plenty of room.
+
+    `accept_overlapping_turns` is refused unless you need `every` below 15m. Nothing serializes rotation turns, so two can in principle run at once and the second's roll can revoke credentials the first just published. A Cron Trigger invocation is capped at fifteen minutes of wall time, so at `every` of 15m or more a second turn cannot start while the first is still alive and that race is unreachable. Below fifteen minutes it is reachable again, and this is how you say you know. It is worth asking first whether a shorter period buys anything: the real rotation rate is already the longer of `every`, your longest `max_ttl`, and the two-minute ledger barrier.
 
     `rotator_token_secret` is a Secrets Store secret holding the rotator's own Cloudflare token — deliberately not the broker's. It needs "Account API Tokens Write" and "Secrets Store Write", and nothing else: rolling a token in place never restates its policies, so the rotator never needs the broker's own permissions. Keeping it separate is the point, so the credential that may write Secrets Store is never the one read on a public request.
 
