@@ -95,8 +95,19 @@ locals {
 
   # The rotator ships in the broker's release, so checksums_sha256 covers it
   # too: it pins SHA256SUMS, and these names are lines in that file.
+  #
+  # The manifest pin is repeated here rather than left to the broker's guard,
+  # and that is the point of it. Both sides read their expected hashes *from*
+  # SHA256SUMS, so a replaced manifest with artifacts to match satisfies the
+  # per-file comparisons on its own terms — only `checksums_sha256` catches
+  # that, by pinning the manifest itself. Relying on the broker's copy of the
+  # check would mean a plan narrowed to the rotator, with `-target`, never
+  # evaluates it: the broker's version resource isn't in that graph. That is
+  # the one Worker where it matters most, since it is the one holding
+  # "Secrets Store Write".
   rotator_release_ok = !local.rotation || local.rotator_dir != null || (
     lookup(local.checksums, "cron-index.js", "") == sha256(local.rotator_index_js) &&
-    lookup(local.checksums, "cron-index_bg.wasm.base64", "") == sha256(local.rotator_wasm_download)
+    lookup(local.checksums, "cron-index_bg.wasm.base64", "") == sha256(local.rotator_wasm_download) &&
+    (var.checksums_sha256 == null || sha256(local.sha256sums) == var.checksums_sha256)
   )
 }

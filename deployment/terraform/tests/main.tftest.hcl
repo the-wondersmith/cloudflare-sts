@@ -382,6 +382,36 @@ run "rejects_a_checksum_mismatch" {
   expect_failures = [cloudflare_worker_version.this]
 }
 
+# The rotator's guard has to catch a replaced manifest on its own, not lean on
+# the broker's. Both read their expected hashes out of SHA256SUMS, so a swapped
+# manifest with artifacts to match passes every per-file comparison — only the
+# pin on the manifest itself refuses it. And a plan narrowed to the rotator
+# with `-target` never evaluates the broker's precondition, which is exactly
+# the deployment where it matters: this is the Worker that holds "Secrets Store
+# Write".
+#
+# Listing both resources is the assertion. `expect_failures` requires every
+# resource named to fail, so this passes only if the rotator's own guard
+# refuses the plan.
+run "rejects_a_checksum_mismatch_on_the_rotator_too" {
+  command = plan
+
+  variables {
+    checksums_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [
+    cloudflare_worker_version.this,
+    cloudflare_worker_version.rotator,
+  ]
+}
+
 run "rejects_a_file_that_doesnt_match_sha256sums" {
   command = plan
 
