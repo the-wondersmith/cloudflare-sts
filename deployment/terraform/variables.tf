@@ -159,32 +159,43 @@ variable "token_rotation" {
   # Shape only. The numeric bounds are preconditions on the rotator's Worker
   # version, where the parsed durations are in hand: a validation block may
   # only refer to its own variable.
+  #
+  # Every one of these is written `var.token_rotation == null ? true : ...`
+  # rather than `var.token_rotation == null || ...`, and that is not a style
+  # choice. `||` does not short-circuit on Terraform 1.9, the floor this module
+  # declares: both operands are evaluated, so the right-hand side reaches
+  # `.slots` on a null and the plan dies with "Attempt to get attribute from
+  # null value" — on the *default*, breaking every deployment that never asked
+  # for rotation at all. The conditional operator does short-circuit there, on
+  # 1.9 and since. Some of these would survive `||` anyway, because `can` and
+  # `try` swallow the error, but relying on that leaves the next validation
+  # someone copies into here a plan-breaking bug.
   validation {
-    condition = var.token_rotation == null || can(regex(
+    condition = var.token_rotation == null ? true : can(regex(
       "^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.token_rotation.every
     ))
     error_message = "token_rotation.every must be a duration such as 30m or 1h."
   }
 
   validation {
-    condition = var.token_rotation == null || can(regex(
+    condition = var.token_rotation == null ? true : can(regex(
       "^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.token_rotation.lifetime
     ))
     error_message = "token_rotation.lifetime must be a duration such as 7d."
   }
 
   validation {
-    condition     = var.token_rotation == null || try(trimspace(var.token_rotation.every) != "", false)
+    condition     = var.token_rotation == null ? true : try(trimspace(var.token_rotation.every) != "", false)
     error_message = "token_rotation.every must not be empty."
   }
 
   validation {
-    condition     = var.token_rotation == null || try(trimspace(var.token_rotation.lifetime) != "", false)
+    condition     = var.token_rotation == null ? true : try(trimspace(var.token_rotation.lifetime) != "", false)
     error_message = "token_rotation.lifetime must not be empty."
   }
 
   validation {
-    condition = var.token_rotation == null || alltrue([
+    condition = var.token_rotation == null ? true : alltrue([
       for id in [var.token_rotation.slots.a, var.token_rotation.slots.b] :
       can(regex("^[0-9a-f]{32}$", id))
     ])
@@ -194,7 +205,7 @@ variable "token_rotation" {
   # Two names for one token would read as a working rotation right up until
   # the first preparation rolled the token the broker is using.
   validation {
-    condition     = var.token_rotation == null || var.token_rotation.slots.a != var.token_rotation.slots.b
+    condition     = var.token_rotation == null ? true : var.token_rotation.slots.a != var.token_rotation.slots.b
     error_message = "token_rotation.slots.a and .b must be two different tokens."
   }
 }

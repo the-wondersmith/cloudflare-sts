@@ -79,6 +79,34 @@ const MIN_EVERY: u64 = MINUTE;
 /// The longest a slot may be given, and the longest it may be asked to last.
 const MAX_LIFETIME: u64 = 365 * DAY;
 
+/// How long a ledger key may take to show up in a listing taken elsewhere.
+///
+/// Workers KV is eventually consistent, and the figure Cloudflare publishes is
+/// "up to 60 seconds **or more**" — a typical case, not a bound. Worse for
+/// this reader than for most: visibility is slowest in a location that
+/// recently read an earlier version, *including* a read that found nothing,
+/// and a rotator that lists the same prefix every turn and finds it empty is
+/// doing exactly that. `list` is cached like `get` — its responses carry a
+/// `cache_status` — so the listing a turn gets is not necessarily the ledger
+/// as it stands.
+///
+/// See [`Rotation::barrier`] for what is done about it, and the rotator's
+/// README for what is not.
+const KV_VISIBILITY: u64 = 60 * SECOND;
+
+/// How long after a flip the broker may still be minting from the slot that
+/// has just gone idle.
+///
+/// The flip writes Secrets Store; the broker reads that secret through its own
+/// binding, and the new value does not reach it instantly. Until it does, the
+/// broker goes on minting children on the slot the rotator now calls idle.
+///
+/// This is an assumption, not a documented figure: Cloudflare publishes no
+/// propagation bound for a Secrets Store secret reaching a Worker's binding.
+/// A minute is generous against what was measured by hand, and the cost of it
+/// being too small is the same as [`KV_VISIBILITY`] being too small.
+const PROPAGATION: u64 = 60 * SECOND;
+
 /// A Cloudflare ID as the API writes them: 32 lowercase hex characters.
 ///
 /// One definition for store IDs, token IDs, and the slot ID read back out of
@@ -206,6 +234,29 @@ pub struct Rotation {
 }
 
 impl Rotation {
+    /// The least time that must pass between a flip and the next one for the
+    /// drain check to mean anything.
+    ///
+    /// The ledger is the one thing standing between a roll and a live R2
+    /// credential, and it is read from an eventually consistent store. Two
+    /// delays stack up behind a key the check needs to see:
+    ///
+    /// 1. the flip has to reach the broker before it stops minting on the slot
+    ///    that just went idle ([`PROPAGATION`]), and
+    /// 2. the key that last mint wrote has to become visible to the rotator
+    ///    ([`KV_VISIBILITY`]).
+    ///
+    /// Rolling before both have elapsed means rolling against a listing that
+    /// could not have shown the mint even if it happened. So no flip happens
+    /// sooner than this, whatever `every` says.
+    ///
+    /// This narrows the window; it does not close it. Cloudflare's figure is
+    /// "60 seconds or more", and the propagation term is an assumption. See
+    /// the rotator's README.
+    pub fn barrier(&self) -> u64 {
+        PROPAGATION + KV_VISIBILITY
+    }
+
     /// How long after a flip the next one may happen.
     ///
     /// A little less than `every`, and that slack is load-bearing. The cron is
@@ -216,25 +267,42 @@ impl Rotation {
     ///
     /// Leaning early costs nothing: rotating sooner than asked is the
     /// direction this design wants, and the drain check is what actually
-    /// stops a rotation being unsafe. Leaning late costs half the rate.
+    /// stops a rotation being unsafe — but only once [`barrier`] has passed,
+    /// which is why that is a floor here and not advice.
+    ///
+    /// [`barrier`]: Self::barrier
     pub fn due_after(&self) -> u64 {
-        self.every - (self.every / 2).min(MARGIN_MS)
+        (self.every - (self.every / 2).min(MARGIN_MS)).max(self.barrier())
     }
 
     /// How much life a slot needs left on it to be sure of reaching its next
     /// preparation.
     ///
     /// A slot is written at its own preparation and not again until the next
-    /// one, two periods later, and a preparation waits for the other slot to
-    /// drain first. Everything after `2 * every` is that wait, at the ceiling
-    /// the broker's policy can't exceed, plus room for the calls the
-    /// preparation itself makes.
+    /// one, and the gap between those two is **two** flips, each of which can
+    /// wait for a drain:
+    ///
+    /// ```text
+    ///      prepare A              prepare B              prepare A
+    ///          │                      │                      │
+    ///          ├──── B must drain ────┤──── A must drain ────┤
+    ///          │                      │                      │
+    ///          └──────────── what A's lifetime must cover ────┘
+    /// ```
+    ///
+    /// Each of those waits is up to [`MAX_TTL`], the ceiling the broker's
+    /// policy cannot exceed, and each is then rounded up to the next turn, so
+    /// each gap is up to `every + MAX_TTL`. Budgeting one drain for both gaps
+    /// is the mistake worth naming, because it passes the settings that break:
+    /// at `every = 30m` with 24h credentials it would accept a 26h `lifetime`
+    /// for a slot that must survive about 49h, and a slot that runs out cannot
+    /// be revived.
     ///
     /// Used twice, which is why it is one function: `lifetime` has to exceed
     /// it, and a slot whose remaining life drops below it is a slot that is no
     /// longer being rotated and will eventually expire unrecoverably.
     pub fn runway(&self) -> u64 {
-        2 * self.every + MAX_TTL + MARGIN_MS
+        2 * (self.every + MAX_TTL) + MARGIN_MS
     }
 
     fn check(&self, at: &str) -> Result<(), String> {
@@ -249,8 +317,9 @@ impl Rotation {
         let needed = self.runway();
         if self.lifetime <= needed {
             return Err(format!(
-                "{at}.lifetime must outlast two rotation periods plus the longest credential the \
-                 broker can hand out: more than {} for this {at}.every, such as 7d",
+                "{at}.lifetime must outlast the two rotations between one preparation of a slot \
+                 and the next, each of which can wait a full credential lifetime for the other \
+                 slot to drain: more than {} for this {at}.every, such as 7d",
                 describe(needed)
             ));
         }
@@ -428,9 +497,9 @@ mod tests {
                 "rotation.lifetime must be at most 365d",
             ),
             (
-                // Shorter than the drain it has to outlast.
+                // Shorter than the two drains it has to outlast.
                 |r| r["lifetime"] = serde_json::json!("2h"),
-                "rotation.lifetime must outlast two rotation periods",
+                "rotation.lifetime must outlast the two rotations",
             ),
             (
                 |r| r["target"]["store_id"] = serde_json::json!("nope"),
@@ -480,15 +549,39 @@ mod tests {
         let mut value = rotation();
         value["lifetime"] = serde_json::json!("1d");
         let err = check(&value).expect_err("it is refused");
-        // 2 * 30m + 24h + 5m.
-        assert!(err.contains("1d1h5m"), "{err}");
+        // 2 * (30m + 24h) + 5m: both drains, not one.
+        assert!(err.contains("2d1h5m"), "{err}");
     }
 
     /// Held at compile time: these are relations between constants, so a
     /// change that broke one should fail the build, not a test run.
     #[test]
-    fn leaves_room_for_a_drain_at_the_floor() {
-        const { assert!(MAX_LIFETIME > 2 * MIN_EVERY + MAX_TTL + MARGIN_MS) };
+    fn leaves_room_for_two_drains_at_the_floor() {
+        const { assert!(MAX_LIFETIME > 2 * (MIN_EVERY + MAX_TTL) + MARGIN_MS) };
+    }
+
+    /// A slot's life has to cover the gap to its *next* preparation, which is
+    /// two flips away, and either of them can sit waiting for the other slot
+    /// to drain. Budgeting one drain is what accepted the settings that break.
+    #[test]
+    fn budgets_a_drain_for_each_of_the_two_flips_in_between() {
+        let runway = |every: &str| {
+            let mut value = rotation();
+            value["every"] = serde_json::json!(every);
+            let r: Rotation = serde_json::from_value(value).expect("it reads");
+            r.runway()
+        };
+        // Two drains at the ceiling, two periods, and room for the calls.
+        assert_eq!(runway("30m"), 2 * (30 * MINUTE + MAX_TTL) + MARGIN_MS);
+        // Which is more than a day longer than budgeting one drain would be.
+        assert!(runway("30m") > 2 * 30 * MINUTE + MAX_TTL + MARGIN_MS + MAX_TTL - MINUTE);
+
+        // The case that gave it away: 26h passes a one-drain budget at this
+        // period, for a slot that can need about 49h.
+        const { assert!(26 * HOUR > 2 * 30 * MINUTE + MAX_TTL + MARGIN_MS) };
+        let mut value = rotation();
+        value["lifetime"] = serde_json::json!("26h");
+        check(&value).expect_err("26h passed the old bound and is refused now");
     }
 
     /// The cron fires one `every` apart, so a turn that insisted on the full
@@ -508,12 +601,36 @@ mod tests {
         assert_eq!(at("1h", "7d"), HOUR - MARGIN_MS);
         // ...and never more than halfway, so two turns in quick succession
         // still can't rotate twice.
-        assert_eq!(at("2m", "7d"), MINUTE);
-        assert_eq!(at("1m", "7d"), 30 * SECOND);
-        for every in ["1m", "2m", "30m", "1h", "12h"] {
+        for every in ["30m", "1h", "12h"] {
             let after = at(every, "30d");
-            assert!(after > 0, "{every}");
-            assert!(after >= parse_duration(every).unwrap() / 2, "{every}");
+            let period = parse_duration(every).unwrap();
+            assert!(after >= period / 2 && after < period, "{every}");
         }
+    }
+
+    /// Below a couple of minutes the barrier takes over, and it has to: the
+    /// drain check reads an eventually consistent ledger, and rolling before
+    /// a mint could possibly have become visible is rolling against a listing
+    /// that proves nothing.
+    #[test]
+    fn never_flips_sooner_than_the_ledger_can_be_believed() {
+        let at = |every: &str| {
+            let mut value = rotation();
+            value["every"] = serde_json::json!(every);
+            let r: Rotation = serde_json::from_value(value).expect("it reads");
+            (r.due_after(), r.barrier())
+        };
+        for every in ["1m", "2m", "30m", "1h"] {
+            let (after, barrier) = at(every);
+            assert!(after >= barrier, "{every}: {after} < {barrier}");
+        }
+        // At the floor the barrier is what decides, not `every` — a turn is
+        // skipped rather than flipping against a listing it can't trust.
+        let (after, barrier) = at("1m");
+        assert_eq!(after, barrier);
+        assert!(
+            after > MIN_EVERY,
+            "the barrier outlasts a one-minute period"
+        );
     }
 }

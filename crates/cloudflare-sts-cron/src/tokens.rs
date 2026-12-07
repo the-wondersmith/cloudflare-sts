@@ -121,6 +121,33 @@ fn expiry_body(slot: &Slot, until: DateTime<Utc>) -> IamTokenBody {
     body
 }
 
+/// Cloudflare's code for "Invalid API Token", which is what a value that has
+/// been rolled away answers.
+const INVALID_TOKEN: i64 = 1000;
+
+/// Whether Cloudflare refused the credential itself, rather than failing to
+/// answer at all.
+///
+/// Only this counts as a value being dead. A transport failure says nothing
+/// about the credential, and a caller that read it as "dead" would roll a slot
+/// the broker is using.
+fn rejected<E: std::fmt::Debug>(err: &cloudflare::v4::ApiOpError<E>) -> bool {
+    err.api().is_some_and(|api| refused(api.status, &api.body))
+}
+
+/// The same question, as a status and a body, so it can be tested without
+/// building one of the client's errors.
+fn refused(status: u16, body: &str) -> bool {
+    status == 401
+        || serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|body| {
+                body.pointer("/errors/0/code")
+                    .and_then(serde_json::Value::as_i64)
+            })
+            .is_some_and(|code| code == INVALID_TOKEN)
+}
+
 impl Api {
     /// Reads a slot token.
     ///
@@ -210,6 +237,35 @@ impl Api {
             .result
             .map(|token| token.id)
             .ok_or_else(|| "tokens.verify returned no token".to_string())
+    }
+
+    /// Which token `value` authenticates as, or `None` if Cloudflare rejects
+    /// it outright.
+    ///
+    /// The difference from [`whoami`](Self::whoami) is the whole point: a
+    /// value that has been rolled away answers "Invalid API Token", and the
+    /// caller needs to tell that apart from a request that never arrived.
+    /// Treating a transport failure as a dead value would have the rotator
+    /// roll a slot the broker has just started using, which is the one thing
+    /// the whole design exists to avoid — so only Cloudflare saying so counts.
+    ///
+    /// # Errors
+    ///
+    /// Anything other than Cloudflare refusing the credential: a transport
+    /// failure, a different status, or an answer with no token in it.
+    pub async fn still_valid(&self, value: &str) -> Result<Option<String>, String> {
+        match self
+            .client_as(value)
+            .accounts_tokens_verify(self.account_id())
+            .await
+        {
+            Ok(verified) => verified
+                .result
+                .map(|token| Some(token.id))
+                .ok_or_else(|| "tokens.verify returned no token".to_string()),
+            Err(err) if rejected(&err) => Ok(None),
+            Err(err) => Err(upstream("tokens.verify", &err)),
+        }
     }
 }
 
@@ -349,6 +405,40 @@ mod tests {
         ] {
             s.status = status;
             assert!(!s.is_usable(), "{:?}", s.status);
+        }
+    }
+
+    /// Only Cloudflare refusing the credential means the credential is dead.
+    ///
+    /// This decides whether a turn concludes that another turn rolled the slot
+    /// out from under it and rolls again. Reading a failure that isn't an
+    /// answer — a transport error, a 500, a rate limit — as "dead" would have
+    /// the rotator roll the slot the broker has just been given, which is the
+    /// one thing the design exists to prevent.
+    #[test]
+    fn counts_only_a_refusal_as_a_value_being_dead() {
+        let invalid = r#"{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}]}"#;
+        assert!(refused(401, invalid));
+        assert!(refused(401, ""), "a 401 is enough on its own");
+        // Cloudflare has answered this one with a 400 as well as a 401, so the
+        // code in the body has to count too.
+        assert!(refused(400, invalid));
+
+        // Everything that is not Cloudflare saying the credential is no good.
+        for (status, body) in [
+            (500u16, ""),
+            (
+                429,
+                r#"{"errors":[{"code":10000,"message":"rate limited"}]}"#,
+            ),
+            (503, "<html>upstream</html>"),
+            (
+                403,
+                r#"{"errors":[{"code":9109,"message":"not permitted"}]}"#,
+            ),
+            (200, ""),
+        ] {
+            assert!(!refused(status, body), "{status} {body}");
         }
     }
 }

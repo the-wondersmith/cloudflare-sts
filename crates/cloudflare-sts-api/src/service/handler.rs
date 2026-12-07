@@ -283,13 +283,21 @@ impl TokenServiceHandler {
                 // the rotator can't see is one it is free to kill at any
                 // moment, hours later, with nothing tying the outage back to
                 // here.
+                //
+                // The clock is read again here rather than reusing
+                // `expires_on`. That was computed before the token was
+                // created, and R2 counts `ttl_seconds` from when it handles
+                // the request below — so the credential outlives `expires_on`
+                // by however long the calls in between took, and a key
+                // carrying that expiry would tell the rotator the slot had
+                // drained while the credential was still good for it.
                 let mint = ledger::mint_id();
                 ledger::record(
                     self.config.ledger(),
                     &parent_access_key_id,
-                    expires_on.timestamp().max(0) as u64,
+                    ttl / 1000,
                     &mint,
-                    now,
+                    Date::now().as_millis() / 1000,
                 )
                 .await
                 .map_err(|why| Error::new(ErrorCode::ServerError, why))?;

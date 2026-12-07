@@ -81,6 +81,14 @@ Then set `token_rotation` in the Terraform module; see
 > while they differ, which is what makes editing them safe — but it also means
 > a pair that never matches never rotates.
 
+> [!IMPORTANT]
+> **If either slot was in use before the broker started writing the ledger,
+> wait out your longest `max_ttl` before switching rotation on.** Credentials
+> minted by a broker that didn't record them aren't in the namespace and can't
+> be put there — they're unenumerable. The rotator would read an empty ledger,
+> call the slot drained, and roll it while they're still live. Either wait, or
+> give it two tokens the old version never used.
+
 ## What decides when it acts
 
 A turn reads four things and writes nothing until all of them agree.
@@ -123,6 +131,14 @@ line, so you can tie a key that's holding up a rotation back to the request that
 made it. No part of a credential goes in a key name — names come back from
 `list` and are captured in trace attributes.
 
+The expiry in the key is measured from a clock reading taken immediately before
+the mint, plus a minute. It is deliberately not the expiry the broker computed
+for the API token earlier in the same request: R2 is asked for a *relative*
+`ttl_seconds` and starts counting when it handles the call, so the credential
+outlives that earlier figure by however long the calls in between took. A key
+carrying it would tell the rotator a slot had drained while the credential was
+still good. Erring long only delays a rotation.
+
 This replaces guessing. The old design waited out a fixed `overlap` long enough
 to cover the worst case, which meant a floor of about three days on the rotation
 period. Now it rolls as soon as the ledger says nothing is outstanding.
@@ -143,15 +159,29 @@ period. Now it rolls as soon as the ledger says nothing is outstanding.
 
 | | |
 |---|---|
-| `every` | How often the active slot is replaced. The cron trigger is **generated from this**, so the two are one knob rather than two that can disagree — which means it has to be a period a cron can name: whole minutes dividing an hour, or whole hours dividing a day. A ceiling, not a promise: a slot can only be rolled once its credentials have expired, so what actually happens is `max(every, your longest max_ttl)`. |
+| `every` | How often the active slot is replaced. The cron trigger is **generated from this**, so the two are one knob rather than two that can disagree — which means it has to be a period a cron can name: whole minutes dividing an hour, or whole hours dividing a day. A ceiling, not a promise: a slot can only be rolled once its credentials have expired and once the ledger can be believed, so what actually happens is `max(every, your longest max_ttl, 2m)`. |
 | `lifetime` | How long a slot is given when prepared. **Not** the leak-healing knob — a leaked value dies when its slot is next rolled, whatever this is. It's how long the rotator may be *dead* before a slot expires. |
 | `slots.a`, `slots.b` | The two token IDs. |
 | `target` | The secret the broker reads. |
 
-`lifetime` has to outlast two periods plus the longest credential the broker can
-hand out, because each slot is only written at its own preparation and the next
-one is two periods away. Both the Worker and the Terraform module check that,
-and say what would have been long enough.
+`lifetime` has to outlast the gap from one preparation of a slot to the next.
+That gap is **two** flips — the other slot's, then its own — and *either* can
+sit waiting a full credential lifetime for the other slot to drain:
+
+```
+     prepare A              prepare B              prepare A
+         │                      │                      │
+         ├──── B must drain ────┤──── A must drain ────┤
+         │                      │                      │
+         └──────────── what A's lifetime must cover ────┘
+```
+
+So the bound is `2 × (every + your longest max_ttl)` plus room for the calls,
+not one drain's worth. Both the Worker and the Terraform module check it, and
+say what would have been long enough. At a half-hour period with 24h
+credentials that is about 49 hours, so the 7d default has plenty of room —
+but a 26h `lifetime` would have looked fine against a one-drain budget and
+left a slot expiring before anything could write to it again.
 
 The reason the margin matters: **an expired token cannot be revived.** `PUT`
 answers `Token not found` for one while `GET` still describes it as `expired`.
@@ -168,6 +198,7 @@ One line per turn, as JSON.
 | `rotation.waiting` | Not due yet. |
 | `rotation.draining` | Due, but the idle slot still has credentials outstanding. Normal. |
 | `rotation.frozen` | The two slots don't grant the same things. Nothing was touched. Clears itself. |
+| `rotation.raced` | The value just written was already dead, so another turn was rotating at the same time. The turn rolled again and rewrote. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
 | `rotation.failed` | The turn stopped. Nothing was touched. |
@@ -179,8 +210,33 @@ settings that's days of notice.
 
 ## Limitations
 
+- **The ledger is eventually consistent, and that is not fully closed.** The
+  drain check is the one thing standing between a roll and a live R2
+  credential, and it reads Workers KV, where a write "may take up to 60 seconds
+  **or more**" to be visible elsewhere. Worse for this reader than for most:
+  visibility is slowest in a location that recently read an earlier version
+  *including a read that found nothing*, and a rotator listing the same prefix
+  every turn and finding it empty is doing exactly that. `list` is cached like
+  `get` — its responses carry a `cache_status`.
+
+  What the rotator does about it: no flip happens sooner than **2 minutes**
+  after the last one, whatever `every` says — one minute for the flip to reach
+  the broker, one for the last mint it made on the old slot to become visible.
+  That covers the published window. It does not *prove* anything, because
+  Cloudflare publishes no bound. If you need a proof rather than a margin, the
+  shape that gives one is reading the ledger through the REST API, which goes
+  to the central store instead of the edge cache — at the cost of a third
+  permission on the rotator's token. That is not what this does today.
+
 - **Both slots are yours to create and to replace.** The rotator never creates
   or deletes a token. If both expire, rotation is over until you rebuild them.
+
+- **Nothing serializes turns.** Two turns at once would both prepare the same
+  slot, and the loser's write would put a value into the secret that the
+  winner's roll had already killed. The turn checks the value again after
+  writing it and rolls once more if it is dead, which closes the gap to a
+  single call and logs `rotation.raced` — but a second failure gives up and
+  says so rather than rolling forever.
 
 - **A hand-written secret desyncs the marker.** Secrets Store keeps a comment
   that a value-only `PATCH` doesn't mention, so writing the secret yourself
@@ -197,8 +253,9 @@ settings that's days of notice.
   as empty, so anything unparseable under the prefix counts as *not* clear
   instead. Each side pins the same literal bytes in a test.
 
-- **`every` below your `max_ttl` does nothing.** The drain check is the real
-  limiter. The turn logs the deferral rather than treating it as a fault.
+- **`every` below your `max_ttl` does nothing**, and neither does `every` below
+  two minutes. The drain check and the visibility barrier are the real
+  limiters. The turn logs the deferral rather than treating it as a fault.
 
 - **`every` has to be a period a cron can name** — whole minutes dividing an
   hour, or whole hours dividing a day. The cron is generated from it, so

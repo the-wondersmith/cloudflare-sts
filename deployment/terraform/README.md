@@ -517,15 +517,21 @@ Mirrored from the rotator's own guardrails, so a bad setting is a plan error
 rather than a Worker that refuses its settings an hour later:
 
 - `every` at least `1m`.
-- `lifetime` more than `2 × every + 24h + 5m`, and at most `365d`.
+- `lifetime` more than `2 × (every + 24h) + 5m`, and at most `365d`.
 - `slots.a` and `slots.b` are token IDs, and are not the same token.
 
 The `lifetime` bound is the one that matters. Each slot is written only at its
-own preparation, and the next one is two periods away; the `24h` is the broker's
-own cap on a profile's `max_ttl`, which bounds how long a slot takes to drain
-before it can be prepared. A slot that runs out in between **expires, and an
-expired token cannot be revived** — `PUT` answers `Token not found` while `GET`
-still describes it — so both would have to be built again by hand.
+own preparation, and **two** flips sit between one preparation and the next —
+the other slot's, then its own. Either can sit waiting for a drain before it
+can happen, and the `24h` is the broker's own cap on a profile's `max_ttl`,
+which bounds that wait. So both waits have to be paid for, not one: at a
+half-hour period that is about 49 hours, and a 26h `lifetime` — which clears a
+one-drain budget comfortably — leaves a slot expiring before anything can write
+to it again.
+
+A slot that runs out in between **expires, and an expired token cannot be
+revived** — `PUT` answers `Token not found` while `GET` still describes it — so
+both would have to be built again by hand.
 
 The error message names a duration that would have worked.
 
@@ -544,10 +550,12 @@ time rather than quietly rounded to whatever the trigger happened to say.
 
 It remains a **ceiling, not a promise**. A slot can only be rolled once every
 credential it fathered has expired, which takes up to your longest `max_ttl`
-after it stops being active. So the period that actually happens is
-`max(every, max_ttl)`, and setting `every` below your `max_ttl` is a way of
-saying "as often as draining allows" — the rotator logs the deferral rather
-than treating it as a fault.
+after it stops being active, and no flip happens within two minutes of the last
+one regardless — the ledger is eventually consistent, and that is how long a
+mint made just before the previous flip may take to become visible. So the
+period that actually happens is `max(every, max_ttl, 2m)`, and setting `every`
+below either is a way of saying "as often as draining allows" — the rotator
+logs the deferral rather than treating it as a fault.
 
 ### Changing which secret the broker uses
 
@@ -587,8 +595,22 @@ because the class has to exist before a version can bind it.
 Turning rotation on changes nothing about the broker: no new binding, no new
 setting. It records its mints into the namespace it already has, whether or not
 a rotator is reading them — which is why the Free-plan write limit above
-applies either way, and why there is no window where a freshly-enabled rotator
-sees an empty ledger and mistakes it for a drained slot.
+applies either way.
+
+> [!IMPORTANT]
+> **Wait out your longest `max_ttl` between the two applies.**
+>
+> The ledger only knows about mints made by a broker that writes it. If either
+> slot was used by the *previous* version, the credentials it handed out are
+> not in the namespace, and nothing can put them there — they are
+> unenumerable. A rotator switched on straight after the upgrade can read an
+> empty ledger, conclude the slot has drained, and roll it while those
+> credentials are still live.
+>
+> So between the two applies, let the old version's invocations finish and
+> then wait out the longest `max_ttl` in your policy. Alternatively, give the
+> rotation two tokens that the upgraded broker has used and the old one never
+> did, in which case there is nothing unrecorded to kill.
 
 See the [rotator's README](../../crates/cloudflare-sts-cron) for what it logs
 and what it can't do.

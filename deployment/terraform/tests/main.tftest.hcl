@@ -701,6 +701,45 @@ run "rejects_a_lifetime_that_doesnt_reach_the_next_preparation" {
   expect_failures = [cloudflare_worker_version.rotator]
 }
 
+# Between one preparation of a slot and the next there are *two* flips, and
+# either can sit waiting a full credential lifetime for the other slot to
+# drain. Budgeting one drain accepted exactly this: 26h clears 2*30m + 24h +
+# 5m, for a slot that can need about 49h. A slot that runs out cannot be
+# revived, so this is the bound worth pinning by example.
+run "rejects_a_lifetime_that_budgets_only_one_drain" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "26h"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+# And the other side of it: a lifetime that does clear both drains plans.
+run "accepts_a_lifetime_that_covers_both_drains" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "50h"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = local.rotation_runway_seconds == 2 * (1800 + 86400) + 300
+    error_message = "the runway must budget a drain for each of the two flips in between"
+  }
+}
+
 # The bound moves with `every`, rather than being a constant: a lifetime that
 # is plenty at a half-hour period is not at a three-day one.
 run "rejects_a_lifetime_that_a_longer_period_outgrew" {

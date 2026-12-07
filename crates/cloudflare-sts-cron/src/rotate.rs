@@ -186,6 +186,24 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
 /// write, every change is to a token nobody is using. After it, the secret and
 /// its marker moved together. A turn that dies at any point leaves the next
 /// one able to work out where it is from the comment alone.
+///
+/// # Two turns at once
+///
+/// Nothing serializes turns. A second one arriving mid-flip sees the same
+/// active slot and the same idle slot, rolls it too, and the two writes race:
+/// the loser puts a value into the secret that the winner's roll already
+/// killed. The broker is then holding a credential that doesn't authenticate,
+/// and — because the marker and the tokens all look exactly as they should —
+/// the next turn finds nothing wrong and waits a full period before touching
+/// anything. A quiet outage, for as long as `every`.
+///
+/// So the value is checked again *after* the write, not only before it. The
+/// window between the two is a single call, and a turn that loses it rolls
+/// once more and writes again rather than leaving a dead value behind. One
+/// repair, not a loop: two turns each repairing forever is the same race with
+/// more steps, and a second failure means something bigger is wrong — a
+/// second rotator, or a person rolling these tokens by hand — which is worth
+/// stopping and saying.
 async fn prepare_and_flip(
     api: &Api,
     rotation: &Rotation,
@@ -193,15 +211,57 @@ async fn prepare_and_flip(
     standby: Slot,
     now: DateTime<Utc>,
 ) -> Result<Outcome, String> {
+    let until = now + TimeDelta::milliseconds(rotation.lifetime as i64);
+    let value = write_slot(api, rotation, secret, &standby, until).await?;
+
+    // What the broker will actually get when it next reads the secret. Every
+    // check before this was of a value nothing else had reason to touch yet;
+    // this is the first one taken after it became the broker's.
+    if api.still_valid(&value).await?.as_deref() == Some(standby.id.as_str()) {
+        return Ok(Outcome::Flipped {
+            to: standby.id,
+            until,
+        });
+    }
+
+    warn!(
+        event = "rotation.raced",
+        slot = %standby.id,
+        message = "the value just written to the secret no longer authenticates, so another turn \
+                   rolled this slot in between; rolling once more and rewriting",
+    );
+    let value = write_slot(api, rotation, secret, &standby, until).await?;
+    if api.still_valid(&value).await?.as_deref() != Some(standby.id.as_str()) {
+        return Err(format!(
+            "the value written for slot {} was killed again before it could be used, so something \
+             else is rolling these tokens; the secret may hold a value that doesn't authenticate",
+            standby.id
+        ));
+    }
+
+    Ok(Outcome::Flipped {
+        to: standby.id,
+        until,
+    })
+}
+
+/// Rolls `standby`, extends it to `until`, proves the new value is that slot,
+/// and writes it to the secret. Hands back the value it wrote.
+async fn write_slot(
+    api: &Api,
+    rotation: &Rotation,
+    secret: &Stored,
+    standby: &Slot,
+    until: DateTime<Utc>,
+) -> Result<String, String> {
     // The old value dies here. Safe only because the ledger said this slot has
     // nothing outstanding.
     let value = api.roll(&standby.id).await?;
 
     // Its own preparation is the only time a slot is written, and the next one
-    // is two periods away, so this has to outlast that gap and the drain
+    // is two periods away, so this has to outlast that gap and the drains
     // inside it. `lifetime` is checked against exactly that when it's read.
-    let until = now + TimeDelta::milliseconds(rotation.lifetime as i64);
-    api.extend(&standby, until).await?;
+    api.extend(standby, until).await?;
 
     // The last thing between a bad roll and a broker holding a credential that
     // doesn't authenticate. It also proves the roll produced the token it was
@@ -220,10 +280,7 @@ async fn prepare_and_flip(
         .await
         .map_err(|why| format!("the secret couldn't be written: {why}"))?;
 
-    Ok(Outcome::Flipped {
-        to: standby.id,
-        until,
-    })
+    Ok(value)
 }
 
 /// Reads both slots and works out which is which.

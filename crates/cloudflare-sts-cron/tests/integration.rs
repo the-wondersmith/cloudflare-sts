@@ -364,6 +364,63 @@ async fn doesnt_write_a_value_that_isnt_the_slot_it_rolled() {
     assert_eq!(world.bound().map(|t| t.id), Some(SLOT_A.to_string()));
 }
 
+/// Nothing serializes turns, so two can prepare the same slot at once: the
+/// loser writes a value the winner's roll has already killed, and the broker
+/// is left holding a credential that doesn't authenticate. Every other signal
+/// looks right — the marker names the slot that is really active, both tokens
+/// are active and match — so the next turn would find nothing wrong and wait
+/// a whole period. Checking the value again *after* the write is what catches
+/// it, and the turn rolls once more rather than leaving it dead.
+#[tokio::test]
+async fn rewrites_the_secret_when_another_turn_rolled_the_slot_underneath_it() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        world.steals_the_value_after = 1;
+    }
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.calls("PATCH", "secrets").len(),
+        2,
+        "the first write was lost to the race and has to be made again"
+    );
+    assert_eq!(
+        world.bound().map(|t| t.id),
+        Some(SLOT_B.to_string()),
+        "and the secret must end up holding a value that is really slot B's"
+    );
+    assert_eq!(
+        world.marked(),
+        Some(marker(SLOT_B)),
+        "with the marker still naming it"
+    );
+}
+
+/// But only once. Two turns each repairing forever is the same race with more
+/// steps, and a value that is killed twice means something bigger is wrong —
+/// a second rotator, or a person rolling these by hand. That is worth
+/// stopping for rather than spending the rotation on.
+#[tokio::test]
+async fn gives_up_rather_than_rolling_forever_against_whatever_is_racing_it() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        world.steals_the_value_after = 5;
+    }
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.calls("PUT", &format!("tokens/{SLOT_B}/value")).len(),
+        2,
+        "one roll, one repair, and then it stops"
+    );
+}
+
 /// The expiry has to be out before the value goes in: a secret holding a
 /// credential that expires in an hour is worse than one holding the old one.
 #[tokio::test]

@@ -182,6 +182,12 @@ pub struct World {
     pub roll_returns_a_stranger: bool,
     /// Refuse to extend a slot's expiry.
     pub extend_fails: bool,
+    /// Roll the slot again *behind* the next `n` writes, the instant each
+    /// lands: another turn, racing this one, killing the value that was just
+    /// put into the secret. Nothing about the tokens or the marker looks
+    /// wrong afterwards — only the value is dead — which is why the rotator
+    /// has to go back and check.
+    pub steals_the_value_after: usize,
     /// How many values the stand-in has rolled, for unique ones.
     pub rolled: usize,
 }
@@ -569,6 +575,18 @@ async fn cloudflare(
             );
         }
         let id = secret.id.clone();
+        let written = secret.value.clone();
+        // Another turn, rolling the same slot the moment this write lands.
+        // The secret now holds a value that no longer authenticates, and
+        // nothing else about the world gives that away.
+        if world.steals_the_value_after > 0 {
+            world.steals_the_value_after -= 1;
+            world.rolled += 1;
+            let n = world.rolled;
+            if let Some(token) = world.tokens.values_mut().find(|t| t.value == written) {
+                token.value = format!("stolen-value-{n}");
+            }
+        }
         if unanswered {
             // Applied, and the caller never finds out. The next turn has to
             // work out that it landed, from the comment alone.

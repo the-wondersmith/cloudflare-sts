@@ -64,6 +64,24 @@ const WIDTH: usize = 10;
 /// there.
 const SLACK: u64 = 5 * 60;
 
+/// How much later than this moment R2 may stamp the credential being recorded.
+///
+/// The expiry in the key has to be one the credential cannot outlive, and the
+/// obvious value — the one the caller already computed for the API token —
+/// isn't. R2 is asked for a *relative* `ttl_seconds`, and it starts counting
+/// when it handles the request, which is after this write, after the
+/// `tokens/verify` before it, and after however long the network took. The
+/// credential therefore expires a little later than the token does, and a key
+/// written with the token's expiry says the slot is drained while a live
+/// credential is still out there — the one case that costs a working
+/// credential.
+///
+/// So the caller passes the moment the mint is about to happen and this is
+/// added on top. Erring long is free: a key that claims more life than its
+/// credential has only delays a rotation, which is the direction this whole
+/// design errs in anyway.
+pub const MINT_SLACK: u64 = 60;
+
 /// The soonest Workers KV will accept an expiry: strictly more than sixty
 /// seconds out. Exactly sixty is refused.
 const FLOOR: u64 = 61;
@@ -91,7 +109,26 @@ fn key(parent: &str, expires_at: u64, mint: &str) -> String {
     format!("{KIND}:{parent}:{expires_at:0WIDTH$}:{mint}")
 }
 
-/// Records a credential about to be minted from `parent`.
+/// The expiry to put in the key for a credential minted around `now` and
+/// living `ttl` seconds.
+fn expires_at(ttl: u64, now: u64) -> u64 {
+    now + ttl + MINT_SLACK
+}
+
+/// How long the key itself is kept, which is not the same question.
+fn expiration(expires_at: u64, now: u64) -> u64 {
+    (expires_at + SLACK).max(now + FLOOR)
+}
+
+/// Records a credential about to be minted from `parent`, living `ttl` seconds
+/// from `now`.
+///
+/// Takes the TTL and the moment rather than an expiry, deliberately. R2 is
+/// asked for a relative TTL and starts counting when it handles the request,
+/// so the only expiry that bounds the credential is one measured from a clock
+/// reading taken here, just before the mint — plus [`MINT_SLACK`] for the hop
+/// itself. Handing this an expiry computed earlier in the request is what put
+/// a credential's real end *after* the ledger said the slot was drained.
 ///
 /// Call this *before* minting, and don't mint if it fails.
 ///
@@ -102,14 +139,15 @@ fn key(parent: &str, expires_at: u64, mint: &str) -> String {
 pub async fn record(
     kv: &KvStore,
     parent: &str,
-    expires_at: u64,
+    ttl: u64,
     mint: &str,
     now: u64,
 ) -> Result<(), String> {
+    let expires_at = expires_at(ttl, now);
     // The credential's own expiry, plus slack, but never so soon that KV
     // refuses it outright. A very short-lived credential would otherwise be
     // unrecordable.
-    let expiration = (expires_at + SLACK).max(now + FLOOR);
+    let expiration = expiration(expires_at, now);
     kv.put(&key(parent, expires_at, mint), "")
         .map_err(|why| format!("the mint ledger can't be written: {why}"))?
         .expiration(expiration)
@@ -164,10 +202,39 @@ mod tests {
     fn never_asks_kv_for_an_expiry_it_refuses() {
         let now = 1_796_420_000;
         // A credential expiring in ten seconds: slack alone clears the floor.
-        let soon = (now + 10 + SLACK).max(now + FLOOR);
+        let soon = expiration(expires_at(10, now), now);
         assert!(soon > now + 60, "{soon} is not far enough out");
-        // And one that has somehow already expired.
-        let past = (now - 1_000 + SLACK).max(now + FLOOR);
-        assert!(past > now + 60, "{past} is not far enough out");
+        // And one asked for no life at all.
+        let none = expiration(expires_at(0, now), now);
+        assert!(none > now + 60, "{none} is not far enough out");
+    }
+
+    /// The expiry in the key has to be one the credential cannot outlive.
+    ///
+    /// R2 counts `ttl_seconds` from when it handles the request, which is
+    /// after this is written — so the credential ends *later* than a naive
+    /// `now + ttl`, and a key carrying that would tell the rotator the slot
+    /// had drained while the credential still worked. The recorded expiry has
+    /// to cover the hop, and erring long only delays a rotation.
+    #[test]
+    fn records_an_expiry_the_credential_cannot_outlive() {
+        let now = 1_796_420_000;
+        let ttl = 3_600;
+
+        // However late R2 stamps it, within the slack, the key still says it
+        // lives at least that long.
+        for delay in 0..=MINT_SLACK {
+            let real_end = now + delay + ttl;
+            assert!(
+                expires_at(ttl, now) >= real_end,
+                "a mint {delay}s late ends at {real_end}, past the recorded {}",
+                expires_at(ttl, now)
+            );
+        }
+
+        // And the bug this replaced: the expiry computed before the token was
+        // created does *not* cover it.
+        let naive = now + ttl;
+        assert!(naive < now + 1 + ttl, "a mint one second late outlives it");
     }
 }

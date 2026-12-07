@@ -78,13 +78,21 @@ locals {
   )
 
   # How much life a slot needs to be sure of reaching its next preparation.
+  #
   # A slot is written at its own preparation and not again until the next one,
-  # two periods later, and a preparation waits for the other slot to drain
-  # first — at most 24h, the broker's own ceiling on a profile's max_ttl —
-  # plus room for the calls the preparation makes. The Worker computes the
-  # same number from the same parts and refuses its settings if `lifetime`
-  # doesn't clear it.
-  rotation_runway_seconds = 2 * local.rotation_every_seconds + 24 * 3600 + 300
+  # and **two** flips sit in between — the other slot's, then its own — each of
+  # which waits for a drain before it can happen. Each wait is up to 24h, the
+  # broker's own ceiling on a profile's max_ttl, and each is then rounded up to
+  # the next turn, so each gap is up to `every + 24h`.
+  #
+  # Budgeting one drain rather than two is the mistake worth naming, because it
+  # accepts exactly the settings that break: at every = 30m with 24h
+  # credentials it would pass a 26h lifetime for a slot that has to survive
+  # about 49h, and a slot that runs out cannot be revived.
+  #
+  # The Worker computes the same number from the same parts and refuses its
+  # settings if `lifetime` doesn't clear it.
+  rotation_runway_seconds = 2 * (local.rotation_every_seconds + 24 * 3600) + 300
 
   # The settings the rotator reads, as one JSON string. A string rather than a
   # `json` binding so wrangler.toml and Terraform mean the same thing, and the
@@ -159,7 +167,7 @@ resource "cloudflare_worker_version" "rotator" {
     # building both of them again by hand.
     precondition {
       condition     = local.rotation_lifetime_seconds > local.rotation_runway_seconds
-      error_message = "token_rotation.lifetime must outlast two rotation periods plus the longest credential the broker can hand out. Each slot is only written at its own preparation, and the next one is two periods away; a slot that runs out in between expires, and an expired token cannot be revived."
+      error_message = "token_rotation.lifetime must outlast the two rotations between one preparation of a slot and the next, each of which can wait a full credential lifetime for the other slot to drain. A slot that runs out in between expires, and an expired token cannot be revived."
     }
 
     precondition {
