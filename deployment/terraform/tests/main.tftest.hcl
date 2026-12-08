@@ -1103,3 +1103,49 @@ run "plants_an_unmarked_ledger_epoch_when_rotation_is_on" {
     error_message = "a numeric placeholder would read as a real epoch and skip the warm-up"
   }
 }
+
+# A Worker is addressed by its script name, so naming both the same makes the
+# broker and the rotator two descriptions of one Worker: both versions upload
+# to it, both deployments promote to 100%, and which build serves is whichever
+# applied last. The broker losing that race answers no requests at all — a
+# release rotator has no `fetch` handler — while the rotator's cron fires on
+# the broker.
+#
+# The module already refuses two slots that are the same token, and a rotator
+# token secret that is the broker's. This is the third thing that has to be two
+# things, and it was the one without a guard.
+run "rejects_a_rotator_that_would_overwrite_the_broker" {
+  command = plan
+
+  variables {
+    worker_name         = "cloudflare-sts-api"
+    rotator_worker_name = "cloudflare-sts-api"
+    token_rotation = {
+      every                = "24h"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [cloudflare_worker_version.rotator]
+}
+
+# And the default pair is accepted, or the guard would refuse every deployment.
+run "accepts_the_default_broker_and_rotator_names" {
+  command = plan
+
+  variables {
+    token_rotation = {
+      every                = "24h"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  assert {
+    condition     = var.rotator_worker_name != var.worker_name
+    error_message = "the defaults must not collide"
+  }
+}

@@ -246,6 +246,22 @@ resource "cloudflare_worker_version" "rotator" {
       )
       error_message = "token_rotation.rotator_token_secret must not be the same secret as cloudflare_token_secret: the rotator needs its own token, or \"Secrets Store Write\" lands on the token the broker reads on every request."
     }
+
+    # And the rotator must not be the broker. A Worker is addressed by its
+    # script name, so two resources naming the same one are two descriptions
+    # of a single Worker: both versions upload to it and both deployments
+    # promote to 100%, so which build ends up serving is whichever applied
+    # last. The broker losing that race is an outage rather than a muddle —
+    # a release rotator has no `fetch` handler at all, by design, so every
+    # request to the broker's hostname would fail — and the rotator's cron
+    # would be firing on the broker meanwhile.
+    #
+    # Nothing downstream catches it: the names are strings, the API upserts,
+    # and Terraform has no reason to think two resources mean one object.
+    precondition {
+      condition     = var.rotator_worker_name != var.worker_name
+      error_message = "rotator_worker_name must not be worker_name: they address the same Cloudflare Worker by script name, so the two deployments would overwrite each other and the broker could end up serving the rotator's build, which answers no requests."
+    }
   }
 
   modules = [
