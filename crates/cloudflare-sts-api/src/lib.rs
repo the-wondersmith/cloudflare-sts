@@ -110,13 +110,12 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             let config = Arc::new(config);
             if let Some(ledger) = config.ledger() {
                 let now = worker::Date::now().as_millis() / 1000;
-                // Before the heartbeat is rewritten, because what it looks at
-                // is whether the *last* run left one. A lapsed heartbeat over
-                // a real epoch means this broker is picking the ledger back up
-                // after a gap, and the warm-up has to start again — otherwise
-                // the first turn after a recovery rolls against records that
-                // were not being kept.
-                match service::ledger::resume(ledger.kv(), now).await {
+                // One call rather than three, because the steps depend on each
+                // other in an order a call site can get wrong silently — see
+                // `ledger::upkeep`. A failure anywhere leaves the heartbeat
+                // absent, which keeps the rotator refusing to roll until a
+                // later run gets through.
+                match service::ledger::upkeep(ledger.kv(), ledger.beat(), now).await {
                     Ok(true) => tracing::warn!(
                         event = "ledger.recording_resumed",
                         message = "the ledger was not being kept for at least one heartbeat's \
@@ -124,16 +123,7 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
                                    wait out a fresh warm-up",
                     ),
                     Ok(false) => {}
-                    Err(why) => tracing::warn!(event = "ledger.resume_failed", message = %why),
-                }
-                // Then the heartbeat. It is the one write here whose absence
-                // stops a rotation, so it must not sit behind anything that
-                // can fail for reasons of its own.
-                if let Err(why) = service::ledger::beat(ledger.kv(), ledger.beat(), now).await {
-                    tracing::warn!(event = "ledger.heartbeat_unwritten", message = %why);
-                }
-                if let Err(why) = service::ledger::mark_epoch(ledger.kv(), now).await {
-                    tracing::warn!(event = "ledger.epoch_unwritten", message = %why);
+                    Err(why) => tracing::warn!(event = "ledger.upkeep_failed", message = %why),
                 }
             }
             TokenServiceHandler::new(config).cleanup().await

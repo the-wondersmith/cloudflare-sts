@@ -219,13 +219,50 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
 /// That Workers KV refused the write. The caller logs it and carries on: one
 /// missed beat is covered by the TTL spanning several periods, and a run of
 /// them should stop rotation, which is what letting the key lapse does.
-pub async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
+async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
     kv.put(ALIVE, now.to_string())
         .map_err(|why| format!("the ledger heartbeat can't be written: {why}"))?
         .expiration_ttl(ttl)
         .execute()
         .await
         .map_err(|why| format!("the ledger heartbeat can't be written: {why}"))
+}
+
+/// Everything the cron owes the ledger, in the one order that is safe.
+///
+/// Returns whether this run picked the ledger back up after a gap.
+///
+/// # Why this is one function and not three calls
+///
+/// The steps are not independent, and the dependency runs the wrong way for a
+/// caller to be trusted with it. [`resume`] decides whether recording was
+/// interrupted by looking for a heartbeat the *last* run left, and [`beat`]
+/// destroys that evidence. So a caller that beats after a failed `resume`
+/// hands the rotator a fresh heartbeat over an epoch still naming a moment
+/// long past: the records read as complete, the roll goes ahead against
+/// credentials nothing recorded, and every later run skips recovery because
+/// the heartbeat it would have looked for is now there. One transient Workers
+/// KV error would lose the gap permanently.
+///
+/// `?` is what rules that out. A `resume` that fails stops the run before the
+/// heartbeat is touched, so the key stays absent, the rotator goes on refusing
+/// to roll, and the next cron tries the whole thing again. Writing it as three
+/// calls at the call site makes the unsafe order just as easy to express as
+/// the safe one, which is why it isn't written that way.
+///
+/// [`mark_epoch`] is last because it is the only step that is a no-op on an
+/// established deployment, and because an epoch written before a heartbeat
+/// that then fails would start a warm-up nothing is confirming.
+///
+/// # Errors
+///
+/// Whichever step Workers KV refused. The caller logs it and goes on to the
+/// token cleanup, which has nothing to do with any of this.
+pub async fn upkeep(kv: &KvStore, ttl: u64, now: u64) -> Result<bool, String> {
+    let resumed = resume(kv, now).await?;
+    beat(kv, ttl, now).await?;
+    mark_epoch(kv, now).await?;
+    Ok(resumed)
 }
 
 /// Restarts the warm-up when this broker is picking the ledger back up after a
@@ -261,10 +298,11 @@ pub async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// That Workers KV refused a read or the write. The caller logs it and carries
-/// on; the next run tries again, and until it succeeds the heartbeat is still
-/// absent, so the rotator is still refusing to roll.
-pub async fn resume(kv: &KvStore, now: u64) -> Result<bool, String> {
+/// That Workers KV refused a read or the write. [`upkeep`] stops there rather
+/// than going on to the heartbeat, which is what makes the next run try again:
+/// while this keeps failing the heartbeat stays absent, so the rotator keeps
+/// refusing to roll.
+async fn resume(kv: &KvStore, now: u64) -> Result<bool, String> {
     let alive = kv
         .get(ALIVE)
         .text()
