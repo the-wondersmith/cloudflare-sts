@@ -683,6 +683,58 @@ mod token_exchange_for_jobs_with_a_bucket {
         );
     }
 
+    /// A fresh opt-in whose first request beats the first cron must not look like
+    /// a recovery.
+    ///
+    /// `resume` reads a missing heartbeat over a real epoch as "a broker that kept
+    /// records has stopped". The request path establishes the epoch, so without
+    /// care it would leave exactly that shape without it being that thing — and
+    /// the next cron would move the epoch again and log `ledger.recording_resumed`,
+    /// which the README tells operators to read as a rollback having happened.
+    ///
+    /// So whoever establishes the epoch certifies it in the same breath.
+    #[tokio::test]
+    async fn a_first_request_leaves_no_trace_of_a_gap_for_the_cron_to_find() {
+        let _t = start().await;
+
+        // The state the Terraform module creates: the key exists, naming no
+        // moment, and no heartbeat has ever been written.
+        kv_put("ledger:epoch", "unmarked");
+        kv_delete("ledger:alive");
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        let established: u64 = kv_text("ledger:epoch")
+            .expect("the request should establish the epoch")
+            .trim()
+            .parse()
+            .expect("a unix second");
+        assert_eq!(
+            kv_text("ledger:alive")
+                .expect("and certify it, or the next cron reads a gap that never happened")
+                .trim()
+                .parse::<u64>()
+                .expect("a unix second"),
+            established,
+            "the heartbeat must name the epoch the request just established"
+        );
+
+        // The cron that follows has nothing to recover from, so the epoch stays
+        // where the request put it.
+        let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert_eq!(
+            kv_text("ledger:epoch")
+                .expect("an epoch")
+                .trim()
+                .parse::<u64>()
+                .expect("a unix second"),
+            established,
+            "a first cron after a first request is not a recovery and must not restart the warm-up"
+        );
+    }
+
     #[tokio::test]
     async fn records_the_mint_under_the_parent_it_used() {
         let _t = start().await;

@@ -98,7 +98,8 @@ Then set `token_rotation` in the Terraform module; see
 > unenumerable. An empty listing from such a broker looks exactly like a
 > drained slot.
 >
-> So the broker writes one more key, `ledger:epoch`, and never moves it. The
+> So the broker writes one more key, `ledger:epoch`, and leaves it where it is
+> for as long as it keeps recording. The
 > rotator refuses to **roll** anything until that marker is 24 hours
 > and five minutes old: the broker's own ceiling on `max_ttl`, which bounds how long an
 > unrecorded credential can still be alive, plus room for a request that was
@@ -127,9 +128,9 @@ Then set `token_rotation` in the Terraform module; see
 > current build that clears within the hour. If it persists, the broker is an
 > older build that keeps no ledger — which is worth knowing.
 >
-> `ledger:epoch` says when the records *began*, and because it is never moved
-> it cannot say they are still being kept: it outlives the broker that wrote
-> it. So the broker refreshes a second key, `ledger:alive`, on every hourly
+> `ledger:epoch` says when the records *began*, and a broker that keeps
+> recording never rewrites it — so on its own it cannot say they are still
+> being kept, because it outlives the broker that wrote it. So the broker refreshes a second key, `ledger:alive`, on every hourly
 > cron, with a lifetime of three periods. A broker that keeps no ledger stops
 > refreshing it and it lapses on its own within about three hours, whereupon
 > the rotator declines to roll and logs `rotation.ledger_stopped`.
@@ -293,7 +294,7 @@ One line per turn, as JSON.
 | `rotation.handover_undated` | The store didn't say when the secret was last written, so the barrier is measured from the slot token instead, which runs early. |
 | `rotation.ledger_warming` | The ledger doesn't yet reach back past the longest credential an unrecorded mint could have made. Nothing is rolled. Normal for a day after an upgrade, and it says when it clears. |
 | `rotation.ledger_unstarted` | The broker has never recorded a mint, so an empty ledger says nothing. Either it has served no request yet, or it's a build that keeps no ledger. |
-| `rotation.ledger_stopped` | The records started and then stopped: `ledger:alive` has lapsed, so either a broker that keeps no ledger is running, or the one that does has missed several hourly crons. Nothing is rolled until it comes back, though slots are still kept from expiring. Worth an alert — this one does not clear itself. |
+| `rotation.ledger_stopped` | The records started and then stopped: `ledger:alive` has lapsed, so either a broker that keeps no ledger is running, or the one that does has missed several hourly crons. Nothing is rolled until it comes back, though the standby is still kept from expiring. Worth an alert — this one does not clear itself, and recovery costs a fresh 24h warm-up because the broker moves the epoch to the moment recording resumed (`ledger.recording_resumed` on the broker's side). |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. The standby is extended; the active slot is only warned about, because writing it would reset the rotation's clock. **This is the one that matters.** |
 | `rotation.slot_extended` | The standby was running out and had its expiry pushed back to a full `lifetime`. Paired with the line above. |

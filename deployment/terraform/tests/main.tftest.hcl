@@ -871,9 +871,9 @@ run "rotator_is_its_own_worker_with_its_own_token" {
   }
 
   # Generated from `every`, so the two can't disagree. At 30m that is twice an
-  # hour, still holding the :37 slot that keeps it off the broker's cleanup.
+  # hour, still holding the :40 phase that keeps it off the broker's cleanup.
   assert {
-    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "7,37 * * * *"
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "10,40 * * * *"
     error_message = "the cron should be generated from token_rotation.every"
   }
 
@@ -1069,8 +1069,8 @@ run "generates_the_cron_from_the_period" {
   }
 
   assert {
-    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "7,22,37,52 * * * *"
-    error_message = "a quarter-hour period should fire four times an hour, on the :37 phase"
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "10,25,40,55 * * * *"
+    error_message = "a quarter-hour period should fire four times an hour, on the :40 phase"
   }
 }
 
@@ -1087,7 +1087,7 @@ run "generates_an_hourly_cron" {
   }
 
   assert {
-    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "37 * * * *"
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "40 * * * *"
     error_message = "an hourly period should be the plain hourly cron"
   }
 }
@@ -1105,7 +1105,7 @@ run "generates_a_multi_hour_cron" {
   }
 
   assert {
-    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "37 0,6,12,18 * * *"
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "40 0,6,12,18 * * *"
     error_message = "a six-hourly period should fire four times a day"
   }
 }
@@ -1179,8 +1179,20 @@ run "allows_a_short_period_when_the_overlap_is_accepted" {
   }
 
   assert {
-    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "7,17,27,37,47,57 * * * *"
+    condition     = cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron == "0,10,20,30,40,50 * * * *"
     error_message = "the acknowledged short period should plan, and still generate its own cron"
+  }
+
+  # And none of its minutes may be the broker's. Under the old :37 anchor this
+  # period generated `7,17,...`, putting a rotator turn in the same minute as
+  # the broker's cleanup — and, worse, in the same minute as the `upkeep`
+  # writes the turn's own ledger reads have to be paired against.
+  assert {
+    condition = !contains(
+      split(",", split(" ", cloudflare_workers_cron_trigger.rotator[0].schedules[0].cron)[0]),
+      split(" ", local.broker_cron)[0],
+    )
+    error_message = "the rotator must not share a minute with the broker's cron"
   }
 }
 

@@ -23,8 +23,11 @@ compatibility_date = "2026-08-15"
 [build]
 command = "worker-build --dev --features stand-ins"
 
+# 8794, not 8792: the rotator's own dev server takes 8792 and its stand-in
+# takes 8793. Sharing one would let a stray `wrangler dev` from the other
+# suite answer this suite's probes, which fails somewhere far from the cause.
 [dev]
-port = 8792
+port = 8794
 
 [observability]
 enabled = true

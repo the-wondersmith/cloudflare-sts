@@ -39,7 +39,7 @@ DEV=$!
 wrangler dev --config wrangler.unrotated.toml --persist-to "$PERSIST" >"$LOG.unrotated" 2>&1 &
 UNROTATED=$!
 
-for port in 8790 8792; do
+for port in 8790 8794; do
   for _ in $(seq 120); do
     curl -s -o /dev/null "http://127.0.0.1:$port/" && break
     kill -0 "$DEV" 2>/dev/null && kill -0 "$UNROTATED" 2>/dev/null || {

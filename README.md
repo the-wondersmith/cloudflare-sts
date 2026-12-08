@@ -108,7 +108,7 @@ be found or backfilled.
 
 **You do not have to time anything.** Enabling rotation creates the
 `ledger:epoch` key holding a placeholder; the broker turns that into a real
-timestamp and never moves it — on each recorded mint, and on its hourly cron,
+timestamp and leaves it alone — on each recorded mint, and on its hourly cron,
 so even a deployment serving no requests gets one.
 
 The rotator then refuses to **roll** any slot until that timestamp is 24 hours

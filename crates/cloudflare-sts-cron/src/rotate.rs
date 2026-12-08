@@ -26,7 +26,7 @@
 //!   call as the value. See [`secrets`](crate::secrets) for why nothing else
 //!   can answer this.
 //! - **Whether the pair still match** — the two tokens' grants. If they have
-//!   drifted apart, someone is editing them, and the turn touches neither.
+//!   drifted apart, someone is editing them, and the turn rolls neither.
 //! - **Whether the idle slot has drained** — the broker's mint ledger. Rolling
 //!   a token kills every R2 credential it fathered, so this is what decides
 //!   when it is safe, rather than a timer long enough to cover the worst case.
@@ -75,14 +75,20 @@ pub enum Outcome {
     NotDue { active: String, due_in: TimeDelta },
     /// It is due, but the idle slot still has credentials outstanding.
     Draining { standby: String, state: Drain },
-    /// The two slots don't grant the same things. Nothing was touched.
+    /// The two slots don't grant the same things, so neither was rolled.
+    ///
+    /// The standby may still have been extended — see [`keep_alive`], which
+    /// runs before this and every other early return. That moves an expiry
+    /// and kills no credential, so "nothing was rolled" is the claim here,
+    /// not "nothing was written".
     Frozen { why: String },
     /// Another turn flipped while this one was deciding, so the slot this was
     /// about to roll is the one the broker has just been given. Nothing was
-    /// touched.
+    /// rolled; the standby may still have been extended.
     Superseded { standby: String, active: String },
     /// The ledger does not yet reach back far enough for an empty listing to
-    /// mean a slot is clear, so nothing may be rolled. Nothing was touched.
+    /// mean a slot is clear, so nothing was rolled. The standby may still
+    /// have been extended.
     Settling { reach: Reach },
 }
 
@@ -466,7 +472,7 @@ fn divergent(active: &Slot, standby: &Slot) -> Result<Option<String>, String> {
         return Ok(None);
     }
     Ok(Some(format!(
-        "slots {} and {} don't grant the same things, so neither was touched; this clears itself \
+        "slots {} and {} don't grant the same things, so neither was rolled; this clears itself \
          once they match again",
         active.id, standby.id
     )))

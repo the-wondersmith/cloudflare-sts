@@ -22,7 +22,7 @@ locals {
   # The broker's own cron, and the period it implies.
   #
   # Offset to :17 so the broker's token cleanup isn't contending with the
-  # rotator's turn at :37. Not operator-configurable: nothing about the
+  # rotator's turn at :40. Not operator-configurable: nothing about the
   # broker's housekeeping is a knob, and making it one would mean a second
   # period to keep in step with the rotator's.
   broker_cron           = "17 * * * *"
@@ -90,20 +90,31 @@ locals {
     )
   )
 
-  # Anchored so the sub-hour case keeps firing at :37 among its other minutes,
-  # which is what holds it clear of the broker's cleanup at :17. Taking the
-  # anchor modulo the step makes the list ascending without wrapping, so it
-  # needs no sorting and carries no leading zeros.
+  # Anchored so the sub-hour case stays clear of the broker's cleanup at :17.
+  #
+  # The minutes are `anchor % every + i * every`, so the broker's minute turns
+  # up in the list exactly when `every` divides `anchor - 17`. An anchor of 37
+  # made that difference 20, which is divisible by 1, 2, 4, 5, 10 and 20 — so
+  # six of the eleven periods a cron can express collided, including 20m, which
+  # needs no opt-in to reach.
+  #
+  # 40 makes the difference 23. Nothing divides a prime that size except 1, so
+  # the only period that can still coincide is `every = "1m"`, where a rotator
+  # firing every minute must share one with anything else. That case already
+  # requires `accept_overlapping_turns`.
+  #
+  # Taking the anchor modulo the step makes the list ascending without
+  # wrapping, so it needs no sorting and carries no leading zeros.
   rotation_cron = (
     !local.rotation ? null :
     local.rotation_every_seconds < 3600
     ? format("%s * * * *", join(",", [
       for i in range(60 / local.rotation_every_minutes) :
-      tostring(37 % local.rotation_every_minutes + i * local.rotation_every_minutes)
+      tostring(40 % local.rotation_every_minutes + i * local.rotation_every_minutes)
     ]))
     : local.rotation_every_seconds == 3600
-    ? "37 * * * *"
-    : format("37 %s * * *", join(",", [
+    ? "40 * * * *"
+    : format("40 %s * * *", join(",", [
       for i in range(24 / local.rotation_every_hours) :
       tostring(i * local.rotation_every_hours)
     ]))

@@ -603,8 +603,8 @@ need to roll faster — this is how to ask for it.
 
 The cron trigger is generated from `every`, so there is no second place for the
 period to be written and no way for the two to disagree. `every = "30m"`
-produces `7,37 * * * *`; `"1h"` produces `37 * * * *`; `"6h"` produces
-`37 0,6,12,18 * * *`. The `:37` offset keeps it clear of the broker's hourly
+produces `10,40 * * * *`; `"1h"` produces `40 * * * *`; `"6h"` produces
+`40 0,6,12,18 * * *`. The `:40` offset keeps it clear of the broker's hourly
 cleanup at `:17`.
 
 That constrains what `every` can be: a whole number of minutes dividing an hour
@@ -671,7 +671,7 @@ applies either way.
 > drained slot.
 >
 > This is handled rather than left to you. The broker writes a `ledger:epoch`
-> key and never moves it — on each recorded mint, and on its hourly cron, so a
+> key and leaves it alone — on each recorded mint, and on its hourly cron, so a
 > deployment serving no requests still gets one. The rotator refuses to
 > **roll** anything until that key is 24 hours and five minutes old: the
 > broker's own ceiling on `max_ttl`, plus room for a request still running on

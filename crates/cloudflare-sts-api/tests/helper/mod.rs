@@ -34,7 +34,7 @@ pub const BROKER: &str = "http://127.0.0.1:8790";
 /// The same build, deployed without the mint-ledger binding: a broker on a
 /// deployment that never opted into token rotation. See
 /// `wrangler.unrotated.toml`.
-pub const BROKER_UNROTATED: &str = "http://127.0.0.1:8792";
+pub const BROKER_UNROTATED: &str = "http://127.0.0.1:8794";
 pub const AUDIENCE: &str = BROKER;
 
 /// Where the stand-ins listen; `wrangler.toml` points the Worker here.

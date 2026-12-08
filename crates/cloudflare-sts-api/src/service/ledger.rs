@@ -129,7 +129,26 @@ const EPOCH: &str = "ledger:epoch";
 /// it.
 const ALIVE: &str = "ledger:alive";
 
-/// Records that the ledger was being kept as of `now`, if nothing has yet.
+/// Whether a value read back from [`EPOCH`] is a moment to measure from, and
+/// which one.
+///
+/// Anything that isn't a plain count of seconds is not. In particular the
+/// Terraform module creates the key holding `unmarked` when rotation is turned
+/// on, so that disabling rotation can destroy it — the broker is what turns
+/// that placeholder into a real epoch, and the rotator refuses to roll until
+/// it has. Reading "there is a key" as "there is an epoch" would leave the
+/// placeholder in place forever and stop the rotation ever starting.
+fn epoch_of(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()
+}
+
+/// Whether [`EPOCH`] holds a real moment rather than the placeholder.
+fn marked(value: Option<&str>) -> bool {
+    epoch_of(value).is_some()
+}
+
+/// Records that the ledger was being kept as of `now`, if nothing has yet, and
+/// gives back the epoch in force along with whether this call is what set it.
 ///
 /// # Why this exists
 ///
@@ -148,8 +167,9 @@ const ALIVE: &str = "ledger:alive";
 /// empty listing means what it appears to mean. The rotator refuses to roll
 /// anything before then, and refuses outright while this key is missing.
 ///
-/// Written once and never moved: a later write would push the safe moment
-/// further out forever and rotation would never start.
+/// Moved only by [`resume`], which is the one event that invalidates what it
+/// says. Nothing else rewrites it: a later write would push the safe moment
+/// further out and, done routinely, rotation would never start.
 ///
 /// The read happens on every mint rather than being remembered per isolate.
 /// Caching it would tie whether the key gets rewritten to how long an isolate
@@ -167,31 +187,14 @@ const ALIVE: &str = "ledger:alive";
 /// so the unsafe direction is closed, and the next request retries. That is
 /// the opposite of the `child:` key, whose absence is what lets a live
 /// credential be killed.
-/// Whether a value read back from [`EPOCH`] is a moment the rotator can
-/// measure from.
-///
-/// Anything that isn't a plain count of seconds is not. In particular the
-/// Terraform module creates the key holding `unmarked` when rotation is turned
-/// on, so that disabling rotation can destroy it — the broker is what turns
-/// that placeholder into a real epoch, and the rotator refuses to roll until
-/// it has. Reading "there is a key" as "there is an epoch" would leave the
-/// placeholder in place forever and stop the rotation ever starting.
-fn epoch_of(value: Option<&str>) -> Option<u64> {
-    value?.trim().parse::<u64>().ok()
-}
-
-fn marked(value: Option<&str>) -> bool {
-    epoch_of(value).is_some()
-}
-
-pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<u64, String> {
+async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(u64, bool), String> {
     let seen = kv
         .get(EPOCH)
         .text()
         .await
         .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
     if let Some(epoch) = epoch_of(seen.as_deref()) {
-        return Ok(epoch);
+        return Ok((epoch, false));
     }
     // Several requests can find it unmarked at once and all try to write it.
     // Workers KV takes one write per second to a given key, so under a burst
@@ -208,9 +211,10 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<u64, String> {
         .execute()
         .await;
     match put {
-        Ok(()) => Ok(now),
+        Ok(()) => Ok((now, true)),
         Err(why) => match kv.get(EPOCH).text().await {
             Ok(seen) => epoch_of(seen.as_deref())
+                .map(|epoch| (epoch, false))
                 .ok_or_else(|| format!("the ledger epoch can't be written: {why}")),
             _ => Err(format!("the ledger epoch can't be written: {why}")),
         },
@@ -282,7 +286,7 @@ pub async fn upkeep(kv: &KvStore, ttl: u64, now: u64) -> Result<bool, String> {
     // The epoch before the heartbeat, because the heartbeat states it. Writing
     // one that certified an epoch this run hadn't established yet would be the
     // same mismatch the value exists to rule out, just manufactured here.
-    let epoch = mark_epoch(kv, now).await?;
+    let (epoch, _) = mark_epoch(kv, now).await?;
     beat(kv, ttl, epoch).await?;
     Ok(resumed)
 }
@@ -350,6 +354,45 @@ async fn resume(kv: &KvStore, now: u64) -> Result<bool, String> {
         .await
         .map_err(|why| format!("the ledger epoch can't be moved: {why}"))?;
     Ok(true)
+}
+
+/// Establishes the epoch from the request path, certifying it as it goes.
+///
+/// # Why this isn't just `mark_epoch`
+///
+/// [`resume`] reads a missing heartbeat over a real epoch as "a broker that
+/// kept records has stopped". An epoch written here without one would be
+/// exactly that shape without being that thing: on a fresh opt-in, a request
+/// arriving before the broker's first cron would mark the epoch, and the cron
+/// would then announce a recovery from a gap that never happened — moving the
+/// epoch again and logging `ledger.recording_resumed`, which the README tells
+/// operators to read as a rollback.
+///
+/// So whoever establishes the epoch also certifies it, and the two keys are
+/// never seen in that misleading combination. The heartbeat goes first: if it
+/// lands and the epoch doesn't, the rotator reads no epoch and waits, which is
+/// the harmless order. The other way round is the one that misreports.
+///
+/// Costs one read on the mint path, as before, and two writes exactly once in
+/// a deployment's life.
+///
+/// # Errors
+///
+/// That Workers KV refused the read or either write. The caller logs it and
+/// carries on: with no epoch established the rotator refuses to roll anything,
+/// so the unsafe direction stays closed and the next request tries again.
+pub async fn establish(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
+    let seen = kv
+        .get(EPOCH)
+        .text()
+        .await
+        .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
+    if marked(seen.as_deref()) {
+        return Ok(());
+    }
+    beat(kv, ttl, now).await?;
+    mark_epoch(kv, now).await?;
+    Ok(())
 }
 
 /// An opaque ID that makes one mint's key distinct from another's in the same
