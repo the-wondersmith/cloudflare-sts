@@ -92,10 +92,42 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<HttpResponse
 }
 
 /// The hourly cleanup of expired `cloudflare-sts:` tokens.
+///
+/// Also where the mint ledger's epoch gets established on a broker nobody is
+/// calling — on a deployment that has opted into rotation, and nowhere else.
+/// Marking it on the exchange path alone would leave a deployment that serves
+/// no requests without one, and the rotator will not roll a slot until the
+/// epoch is old enough — so nothing would ever rotate while both Workers sat
+/// there healthy. A cron fires whether or not anyone is asking for
+/// credentials, which is exactly the property needed.
+///
+/// The same run refreshes the heartbeat, and that one has no other writer at
+/// all: it is what says the records are *still* being kept.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let deleted = match Config::load(&env).await {
-        Ok(config) => TokenServiceHandler::new(Arc::new(config)).cleanup().await,
+        Ok(config) => {
+            let config = Arc::new(config);
+            if let Some(ledger) = config.ledger() {
+                let now = worker::Date::now().as_millis() / 1000;
+                // One call rather than three, because the steps depend on each
+                // other in an order a call site can get wrong silently — see
+                // `ledger::upkeep`. A failure anywhere leaves the heartbeat
+                // absent, which keeps the rotator refusing to roll until a
+                // later run gets through.
+                match service::ledger::upkeep(ledger.kv(), ledger.beat(), now).await {
+                    Ok(true) => tracing::warn!(
+                        event = "ledger.recording_resumed",
+                        message = "the ledger was not being kept for at least one heartbeat's \
+                                   lifetime; the epoch has been moved to now and rotation will \
+                                   wait out a fresh warm-up",
+                    ),
+                    Ok(false) => {}
+                    Err(why) => tracing::warn!(event = "ledger.upkeep_failed", message = %why),
+                }
+            }
+            TokenServiceHandler::new(config).cleanup().await
+        }
         Err(err) => Err(v1::Error::new(ErrorCode::ServerError, err.to_string())),
     };
     match deleted {

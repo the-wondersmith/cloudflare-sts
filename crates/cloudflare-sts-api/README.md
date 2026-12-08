@@ -85,8 +85,10 @@ and `defaults` variables, takes `policy` from its `cedar_policy`, and writes
 both to the KV namespace it binds. Under `wrangler dev`, they're the
 integration tests' `tests/config.toml` and `tests/policy.cedar`, which
 `tests/run.sh` puts in the local namespace. By hand:
-`wrangler kv key put config --path config.toml --namespace-id <id>`, then
-`policy` the same way.
+`wrangler kv key put --remote config --path config.toml --namespace-id <id>`, then
+`policy` the same way. `--remote` matters: Wrangler v4 made `--local` the
+default for `kv key` commands, so without it the write lands in local storage
+and the deployed broker never sees it.
 
 **A policy change takes effect within about two minutes**, not at once: an isolate holds
 the policy it read for 60 seconds, and KV's own edge cache can serve the previous
@@ -552,7 +554,7 @@ For the caller's own mistakes (400) the description says what was wrong, for exa
 | One repo reaches another's R2 keys | Prefixes must end in `/`, placeholders fill whole segments from verified claims with a fixed character set, and both the template and the result are checked. Prefer ID-based prefixes |
 | Stolen JWT replayed | Short JWT lifetime and a custom audience |
 | One caller reaches another's R2 keys through a prefix claim | A value spans path segments only as a template's one placeholder, and every filled-in prefix is checked again |
-| Cloudflare token exfiltrated | Kept in Secrets Store, so it isn't in Terraform state or CI. Only code running in the Worker can read it. Restrict who can deploy Workers in the broker's account, rotate the Cloudflare token, and consider a dedicated account per trust domain. |
+| Cloudflare token exfiltrated | Kept in Secrets Store, so it isn't in Terraform state or CI. Only code running in the Worker can read it. Restrict who can deploy Workers in the broker's account, rotate the Cloudflare token, and consider a dedicated account per trust domain. [cloudflare-sts-cron](../cloudflare-sts-cron) rolls it on a period for you, from a Worker with no public surface. |
 | Token flooding | Only callers the policy allows can mint. Tokens are short-lived, revoked at job end, and cleaned up hourly. There's no rate limit yet (see [Limitations](#limitations)). |
 
 ### Audit log
@@ -610,6 +612,7 @@ The other events:
 - **Secrets Store is required, and in open beta.** The Cloudflare token is only accepted from Secrets Store, so a plain Worker secret can't end up in Terraform state or deploy tooling. Accounts without Secrets Store can't run the broker yet.
 - **Access service tokens last at least 10 minutes,** and a job that dies before its last step leaves its token valid until then. One application per grant, and Access can't scope a token to reads.
 - **R2 credentials can't be revoked early.** They last their TTL; only rolling the Cloudflare token cuts them all off. One bucket per grant, and only buckets outside a jurisdiction.
+- **With token rotation enabled, each R2 credential costs one Workers KV write, and a failed write fails the request.** Before minting, the broker records the credential's parent token and expiry under a `child:` prefix. That record is the only way anything can know a credential exists — R2 temporary credentials can't be listed or revoked individually — and it's what lets [the rotator](../cloudflare-sts-cron) tell when a token is safe to roll. A credential nothing recorded is one the rotator is free to kill hours later, so the write happens first and the mint doesn't happen without it. On the **Workers Free plan** that caps the broker at **1,000 R2 credentials a day** (the KV write limit, resetting at 00:00 UTC); on a paid plan it's 1M/month included, then $5/million. **Without rotation none of this happens:** the ledger lives behind the `CLOUDFLARE_STS_API_LEDGER_KV` binding, which the Terraform module adds only when `token_rotation` is set, and a broker without it keeps no ledger at all. With it, the broker also writes a `ledger:alive` key once an hour from its cron — 24 writes a day, saying the records are still being kept — and refuses to start if `CLOUDFLARE_STS_API_LEDGER_HEARTBEAT` isn't bound beside the namespace, since a ledger nothing can confirm is current would quietly stop every rotation.
 - **No rate limit.** A workflow the policy allows can mint as often as it runs. Each token expires within minutes, is revoked at job end and cleaned up hourly, but a compromised workflow could still create many tokens at once. Cloudflare's rate-limit binding was tried and didn't enforce a 30-per-minute limit against ~85 requests a minute, so it was left out. An exact per-repository limit (e.g. a Durable Object) may come later.
 
 ## Code

@@ -31,6 +31,10 @@ use serde_json::{Map, Value, json};
 /// Where `tests/run.sh` serves the Worker. It's also the broker's own URL in the
 /// test policy, and the audience of the stand-in issuers' tokens.
 pub const BROKER: &str = "http://127.0.0.1:8790";
+/// The same build, deployed without the mint-ledger binding: a broker on a
+/// deployment that never opted into token rotation. See
+/// `wrangler.unrotated.toml`.
+pub const BROKER_UNROTATED: &str = "http://127.0.0.1:8794";
 pub const AUDIENCE: &str = BROKER;
 
 /// Where the stand-ins listen; `wrangler.toml` points the Worker here.
@@ -299,8 +303,20 @@ async fn reply(response: reqwest::Response) -> Reply {
 
 /// POSTs a form to the Worker.
 pub async fn post_form(path: &str, form: &[(&str, &str)]) -> Reply {
+    post_form_to(BROKER, path, form).await
+}
+
+/// The same, against a specific instance.
+///
+/// There are two: the one `wrangler.toml` describes, and the one
+/// `wrangler.unrotated.toml` describes on [`BROKER_UNROTATED`], which is the
+/// same build with the mint-ledger binding left off. Both read the same
+/// policy, so a token minted for [`AUDIENCE`] is good at either — the broker
+/// checks the audience against the policy's provider, not against its own
+/// host.
+pub async fn post_form_to(broker: &str, path: &str, form: &[(&str, &str)]) -> Reply {
     let response = reqwest::Client::new()
-        .post(format!("{BROKER}{path}"))
+        .post(format!("{broker}{path}"))
         .form(form)
         .send()
         .await
@@ -331,13 +347,18 @@ pub async fn call(method: Method, path: &str) -> Reply {
 
 /// Exchanges a job's OIDC token at `POST /oauth/token`, with the broker's own fields.
 pub async fn job_token(jwt: &str, fields: &[(&str, &str)]) -> Reply {
+    job_token_at(BROKER, jwt, fields).await
+}
+
+/// The same, against a specific instance — see [`post_form_to`].
+pub async fn job_token_at(broker: &str, jwt: &str, fields: &[(&str, &str)]) -> Reply {
     let mut form = vec![
         ("grant_type", GRANT),
         ("subject_token", jwt),
         ("subject_token_type", ID_TOKEN),
     ];
     form.extend_from_slice(fields);
-    post_form("/oauth/token", &form).await
+    post_form_to(broker, "/oauth/token", &form).await
 }
 
 /// Revokes `token` at `POST /oauth/revoke`, form-encoded as RFC 7009 has it.
@@ -486,6 +507,15 @@ pub struct FakeCloudflare {
     pub fail_create: bool,
     pub fail_r2: bool,
     pub fail_access: bool,
+    /// Answer `tokens/verify` with this ID instead of the token's own.
+    ///
+    /// The mint ledger's key is built from that ID, so a long enough one
+    /// pushes the key past Workers KV's 512-byte limit and the write fails.
+    /// That is the only way this harness can reach the "the ledger couldn't
+    /// be written" path: the namespace is a real local one, and there is no
+    /// knob on it to make a write fail. The cause is contrived; the path it
+    /// exercises is exactly the one a Free-plan write limit would take.
+    pub verifies_as: Option<String>,
     seq: u32,
 }
 
@@ -523,6 +553,7 @@ impl FakeCloudflare {
             fail_create: false,
             fail_r2: false,
             fail_access: false,
+            verifies_as: None,
             seq: 0,
         };
         fake.add(
@@ -616,9 +647,11 @@ impl FakeCloudflare {
         // Everything below takes the Cloudflare token, except verify, which takes the presented one.
         if method == Method::GET && path == format!("{acct}/tokens/verify") {
             return match self.tokens.values().find(|t| t.value == auth) {
-                Some(t) => {
-                    envelope(json!({ "id": t.id, "status": t.status, "expires_on": t.expires_on }))
-                }
+                Some(t) => envelope(json!({
+                    "id": self.verifies_as.clone().unwrap_or_else(|| t.id.clone()),
+                    "status": t.status,
+                    "expires_on": t.expires_on,
+                })),
                 None => api_error(401, "Invalid API Token"),
             };
         }

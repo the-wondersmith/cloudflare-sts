@@ -44,8 +44,9 @@ use cloudflare_sts_sdk::v1::{
 use tracing::{error, info, warn};
 use worker::{Date, send::SendFuture};
 
-use super::config::{
-    AccessConfig, BucketPermission, Config, ProfileConfig, ProviderConfig, Refusal,
+use super::{
+    config::{AccessConfig, BucketPermission, Config, ProfileConfig, ProviderConfig, Refusal},
+    ledger,
 };
 use crate::oidc::{self, Jwt};
 
@@ -210,6 +211,33 @@ impl TokenServiceHandler {
 
         let cloudflare = self.cloudflare().await?;
         let now = Date::now().as_millis() / 1000;
+
+        // The marker saying how far back the ledger's records go, written by
+        // whichever request gets there first.
+        //
+        // Nothing at all on a deployment that hasn't opted into rotation:
+        // there is no ledger binding, so there is no ledger, and this is one
+        // of the two places that would otherwise be a behavioural difference
+        // the operator never asked for.
+        //
+        // Here rather than beside the mint below, and that placement is the
+        // point: a deployment whose profiles issue only Cloudflare tokens or
+        // Access credentials never enters the bucket branch at all. Leaving it
+        // unwritten would park the rotator in its warm-up for good — and since
+        // a slot is given its new expiry in the same step it is rolled, the
+        // slots would not merely stop rotating, they would expire, which
+        // nothing can undo.
+        //
+        // Deliberately not fatal, unlike the per-mint key. A missing marker
+        // makes the rotator refuse to roll, which is the safe direction, and
+        // the next request tries again. Failing a caller's request to protect
+        // a condition that is already fail-safe would trade an outage for
+        // nothing.
+        if let Some(ledger) = self.config.ledger()
+            && let Err(why) = ledger::establish(ledger.kv(), ledger.beat(), now).await
+        {
+            warn!(event = "ledger.epoch_unwritten", message = %why);
+        }
         // In whole seconds, which is what the tokens API takes.
         let expires_on = DateTime::from_timestamp((now + ttl / 1000) as i64, 0).unwrap_or_default();
 
@@ -269,6 +297,40 @@ impl TokenServiceHandler {
                     .result
                     .ok_or_else(|| missing("tokens.verify"))?
                     .id;
+
+                // Recorded before it is minted, never after. The rotator rolls
+                // a token only once this says nothing it fathered is still
+                // alive, and a record written afterwards is one that can be
+                // lost while its credential is live — which is the case that
+                // kills a working credential. Written first, the worst a
+                // failure leaves behind is a record of a mint that never
+                // happened, which only delays a rotation.
+                //
+                // And if it can't be written the credential isn't minted: one
+                // the rotator can't see is one it is free to kill at any
+                // moment, hours later, with nothing tying the outage back to
+                // here.
+                //
+                // The clock is read again here rather than reusing
+                // `expires_on`. That was computed before the token was
+                // created, and R2 counts `ttl_seconds` from when it handles
+                // the request below — so the credential outlives `expires_on`
+                // by however long the calls in between took, and a key
+                // carrying that expiry would tell the rotator the slot had
+                // drained while the credential was still good for it.
+                let mint = ledger::mint_id();
+                if let Some(ledger) = self.config.ledger() {
+                    ledger::record(
+                        ledger.kv(),
+                        &parent_access_key_id,
+                        ttl / 1000,
+                        &mint,
+                        Date::now().as_millis() / 1000,
+                    )
+                    .await
+                    .map_err(|why| Error::new(ErrorCode::ServerError, why))?;
+                }
+
                 let request = R2TempAccessCredsRequest {
                     bucket: bucket.name.clone(),
                     objects: None,
@@ -306,6 +368,9 @@ impl TokenServiceHandler {
                     prefixes = ?prefixes,
                     permission = bucket.permission.as_str(),
                     expires_at = expires_on.timestamp(),
+                    // Ties this request to the ledger key it wrote, so an
+                    // operator can see what is holding up a rotation.
+                    mint = %mint,
                 );
                 Ok(BucketCredentials {
                     access_key_id,

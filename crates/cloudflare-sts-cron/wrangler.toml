@@ -1,0 +1,79 @@
+# The rotator under `wrangler dev`: the integration tests' setup. A
+# `stand-ins` build takes Cloudflare's API from the tests' stand-in, which they
+# serve on 127.0.0.1:8793 while they run. Releases are built without
+# `stand-ins` and deployed with deployment/terraform.
+#
+# There is no route and no custom domain: the cron is the only thing that
+# reaches a deployed rotator, and there is no `fetch` handler for it to reach.
+name = "cloudflare-sts-cron"
+main = "build/index.js"
+compatibility_date = "2026-08-15"
+
+[build]
+command = "worker-build --dev --features stand-ins"
+
+[dev]
+port = 8792
+
+[observability]
+enabled = true
+
+# One period apart, matching `every` below: the Terraform module generates this
+# from it so the two can't drift, and this file says by hand what that would
+# have generated for `every = "30m"`. Offset from the broker's cleanup at :17
+# so the two aren't contending for the same account's token listings.
+#
+# Still a ceiling rather than a promise: a turn acts only when the idle slot
+# has drained, which takes up to the longest `max_ttl` the broker will hand
+# out. A deferral is logged, not treated as a fault.
+[triggers]
+crons = ["7,37 * * * *"]
+
+[vars]
+CLOUDFLARE_STS_CRON_ACCOUNT_ID = "0123456789abcdef0123456789abcdef"
+CLOUDFLARE_STS_CRON_CLOUDFLARE_URL = "http://127.0.0.1:8793/cloudflare/client/v4"
+# One JSON string rather than a table: it's read with `serde_json`, and a
+# string is the one shape that means the same thing in wrangler.toml and in a
+# Terraform `plain_text` binding.
+#
+# `slots` are the two tokens the rotator alternates between, made by hand and
+# never created or deleted by it — a token may not grant "Account API Tokens
+# Write" to one it creates, so a rotator that made its own successors could
+# never give them the permission to go on rotating.
+CLOUDFLARE_STS_CRON_ROTATION = '''
+{
+  "every": "30m",
+  "lifetime": "7d",
+  "target": {
+    "store_id": "00000000000000000000000000000000",
+    "name": "cloudflare-token"
+  },
+  "slots": {
+    "a": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "b": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}
+'''
+
+# The rotator's own token: "Account API Tokens Write" and "Secrets Store
+# Write", and nothing else. Deliberately not the broker's token — that is the
+# whole point of this Worker.
+#
+# It does not need the broker's own permissions. Rolling a token in place
+# changes only its value and leaves the policies untouched, so nothing here
+# ever grants anything.
+#
+# Secrets Store only, as the broker insists for its own: a plain
+# `wrangler secret` would put the value through Terraform's state.
+[[secrets_store_secrets]]
+binding = "CLOUDFLARE_STS_CRON_CLOUDFLARE_TOKEN"
+store_id = "00000000000000000000000000000000"
+secret_name = "cloudflare-rotator-token"
+
+# The broker's policy namespace, where it also records each credential it
+# mints. The rotator reads those records to tell when a slot has drained and
+# is safe to roll; it never writes here. Workers KV has no read-only binding,
+# so that is kept by the one module that touches it exposing no way to write.
+[[kv_namespaces]]
+binding = "CLOUDFLARE_STS_CRON_LEDGER_KV"
+id = "00000000000000000000000000000000"

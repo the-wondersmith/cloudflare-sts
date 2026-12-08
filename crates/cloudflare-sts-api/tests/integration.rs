@@ -35,8 +35,212 @@ fn token_count() -> usize {
     world().cloudflare.tokens.len()
 }
 
+/// The mint ledger's keys, read out of the same local namespace the Worker
+/// writes them to.
+///
+/// Read with `wrangler` rather than through the Worker, deliberately: the
+/// broker has no read path for these and should not grow one — it writes
+/// them and never looks at them again. The persist directory is the one
+/// `tests/run.sh` gives `wrangler dev`.
+fn ledger_keys() -> Vec<String> {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "list",
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+            "--prefix",
+            "child:",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    assert!(
+        out.status.success(),
+        "wrangler kv key list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Wrangler prints a banner before the JSON.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json = &stdout[stdout.find('[').expect("a JSON array of keys")..];
+    serde_json::from_str::<Vec<Value>>(json)
+        .expect("a JSON array of keys")
+        .into_iter()
+        .filter_map(|k| k["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Removes a key, so a test can start from its genuine absence.
+///
+/// `start()` resets the stand-in's world but not the KV namespace, which every
+/// test in the run shares. Without this, a test asserting that something
+/// *writes* a key can pass on a key an earlier test left behind — which is
+/// exactly how a regression in who writes the epoch would go unnoticed.
+fn kv_put(key: &str, value: &str) {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "put",
+            key,
+            value,
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    assert!(
+        out.status.success(),
+        "wrangler kv key put failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn kv_delete(key: &str) {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "delete",
+            key,
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    assert!(
+        out.status.success(),
+        "wrangler kv key delete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// One key's value, or `None` if it isn't there.
+fn kv_text(key: &str) -> Option<String> {
+    let out = std::process::Command::new("wrangler")
+        .args([
+            "kv",
+            "key",
+            "get",
+            key,
+            "--binding",
+            "CLOUDFLARE_STS_API_POLICY_KV",
+            "--local",
+            "--persist-to",
+            ".wrangler/integration",
+            "--text",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("wrangler should be on PATH: tests/run.sh uses it too");
+    // Wrangler prints a banner first; the value is the last non-empty line.
+    // And a key that isn't there is *not* an error to it: it prints "Value not
+    // found" and exits 0, so without this check an absent key reads back as
+    // the string "Value not found" and every assertion on it passes vacuously.
+    let value = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    (out.status.success() && value != "Value not found").then_some(value)
+}
+
 mod token_exchange_for_jobs {
     use super::*;
+
+    /// Terraform owns the epoch key so that disabling rotation destroys it,
+    /// which means it creates the key holding a placeholder rather than a
+    /// time. The broker is what turns that into a real epoch; if it read "the
+    /// key exists" as "the epoch is set", the placeholder would sit there
+    /// forever and the rotator — which refuses to measure from a value it
+    /// can't parse — would never roll anything again.
+    #[tokio::test]
+    async fn turns_the_placeholder_terraform_plants_into_a_real_epoch() {
+        let _t = start().await;
+        kv_put("ledger:epoch", "unmarked");
+        assert_eq!(kv_text("ledger:epoch").as_deref(), Some("unmarked"));
+
+        let before = now();
+        let res = job_token(
+            &sign(github_claims(json!({}))),
+            &[("scope", "workers-deploy")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        let epoch = kv_text("ledger:epoch").expect("an epoch");
+        let seconds: u64 = epoch
+            .parse()
+            .unwrap_or_else(|_| panic!("the placeholder should have been replaced, got {epoch:?}"));
+        assert!(
+            seconds >= before && seconds <= now() + 5,
+            "{seconds} should be about now ({before})"
+        );
+
+        // And having marked it, it is write-once again: a second exchange
+        // leaves it exactly where it is, or the warm-up would never end.
+        let res = job_token(
+            &sign(github_claims(json!({}))),
+            &[("scope", "workers-deploy")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert_eq!(
+            kv_text("ledger:epoch").as_deref(),
+            Some(epoch.as_str()),
+            "the epoch must not move once it is a real one"
+        );
+    }
+
+    /// The rotator will not roll a slot until this marker exists, so a
+    /// deployment whose profiles mint no R2 credentials still has to write it
+    /// or nothing there ever rotates.
+    ///
+    /// This request issues a Cloudflare token and touches no bucket, which is
+    /// exactly the path that used to leave the marker unwritten.
+    #[tokio::test]
+    async fn marks_the_epoch_without_ever_minting_an_r2_credential() {
+        let _t = start().await;
+        // Tests share one KV namespace and `start()` doesn't touch it, so an
+        // R2 test earlier in the run may already have written the epoch. That
+        // would let this pass against a broker that only marks it on the
+        // bucket path — the precise regression it exists to catch.
+        kv_delete("ledger:epoch");
+        assert!(
+            kv_text("ledger:epoch").is_none(),
+            "this test has to start from a genuinely absent epoch"
+        );
+
+        let res = job_token(
+            &sign(github_claims(json!({}))),
+            &[("scope", "workers-deploy")],
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert!(
+            r2_bodies().is_empty(),
+            "this scope should mint no R2 credentials: {:?}",
+            r2_bodies()
+        );
+        assert!(
+            kv_text("ledger:epoch").is_some(),
+            "a token-only deployment must still say when its ledger starts, or \
+             rotation stalls there for good"
+        );
+    }
 
     #[tokio::test]
     async fn mints_a_scoped_expiring_token() {
@@ -394,6 +598,245 @@ mod token_exchange_for_jobs_with_a_bucket {
         assert!(t.audits("r2.issued").await.is_empty());
     }
 
+    /// The ledger write is fail-closed, and this is that contract rather than
+    /// its arithmetic.
+    ///
+    /// A credential the rotator can't see is one it is free to roll away at
+    /// any moment, hours later, with nothing tying the outage back to the
+    /// request that caused it. So a ledger write that fails has to stop the
+    /// mint — and the API token already created for this request has to be
+    /// discarded with it, or the broker leaks a token nobody asked for.
+    ///
+    /// The failure is provoked by making `tokens/verify` answer with an
+    /// enormous ID: the key is built from it, so the key goes past Workers
+    /// KV's limit and the write is refused. Contrived as a cause, but it is
+    /// the same path a Free-plan write limit takes, and the namespace here is
+    /// a real local one with no knob to fail on demand.
+    #[tokio::test]
+    async fn refuses_to_mint_a_credential_it_couldnt_record() {
+        let t = start().await;
+        world().cloudflare.verifies_as = Some("p".repeat(600));
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 500, "{}", res.text);
+        assert_error(&res, "server_error");
+
+        assert!(
+            r2_bodies().is_empty(),
+            "no credential may be minted once the record of it has failed"
+        );
+        assert!(
+            t.audits("r2.issued").await.is_empty(),
+            "and none may be reported as issued"
+        );
+        assert_eq!(
+            token_count(),
+            1,
+            "the API token created for this request has to be discarded too"
+        );
+        assert_matches(
+            &t.audit("token.revoke").await.unwrap(),
+            json!({ "reason": "discarded" }),
+        );
+    }
+
+    /// And the other half: a mint that succeeds leaves a key the rotator can
+    /// find, naming the parent it actually used and a deadline the credential
+    /// cannot outlive.
+    ///
+    /// The key's shape is pinned by unit tests on both sides. What this adds
+    /// is that the *handler* passes the right parent and the right TTL —
+    /// nothing else proves the ID in the key is the one R2 was given.
+    /// The rotator will not roll anything until the ledger says how far back
+    /// its records go, because an empty listing from a broker that never kept
+    /// one looks exactly like a drained slot. So the broker has to write that
+    /// marker, and a mint is where it does it.
+    ///
+    /// The marker must also never move. It is written once and left alone: a
+    /// later write would push the moment the ledger can be believed further
+    /// out every time, and rotation would never start. Two mints here, and the
+    /// value is the same after both.
+    #[tokio::test]
+    async fn says_from_when_its_records_are_complete_and_never_moves_it() {
+        let _t = start().await;
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        // A timestamp the rotator can measure a day from, not an opaque flag:
+        // a marker it can't parse is one it treats as absent.
+        let first = kv_text("ledger:epoch").expect("a mint should leave the epoch marker behind");
+        let parsed: u64 = first.trim().parse().expect("the epoch is a unix second");
+        assert!(
+            parsed <= now() + 1,
+            "the epoch {parsed} should not be in the future"
+        );
+
+        // Every test in the run shares one namespace, so this may well have
+        // been written by an earlier one. That is the point: it stays put.
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert_eq!(
+            kv_text("ledger:epoch").as_deref(),
+            Some(first.as_str()),
+            "a second mint must not move the epoch"
+        );
+    }
+
+    /// A fresh opt-in whose first request beats the first cron must not look like
+    /// a recovery.
+    ///
+    /// `resume` reads a missing heartbeat over a real epoch as "a broker that kept
+    /// records has stopped". The request path establishes the epoch, so without
+    /// care it would leave exactly that shape without it being that thing — and
+    /// the next cron would move the epoch again and log `ledger.recording_resumed`,
+    /// which the README tells operators to read as a rollback having happened.
+    ///
+    /// So whoever establishes the epoch certifies it in the same breath.
+    #[tokio::test]
+    async fn a_first_request_leaves_no_trace_of_a_gap_for_the_cron_to_find() {
+        let _t = start().await;
+
+        // The state the Terraform module creates: the key exists, naming no
+        // moment, and no heartbeat has ever been written.
+        kv_put("ledger:epoch", "unmarked");
+        kv_delete("ledger:alive");
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        let established: u64 = kv_text("ledger:epoch")
+            .expect("the request should establish the epoch")
+            .trim()
+            .parse()
+            .expect("a unix second");
+        assert_eq!(
+            kv_text("ledger:alive")
+                .expect("and certify it, or the next cron reads a gap that never happened")
+                .trim()
+                .parse::<u64>()
+                .expect("a unix second"),
+            established,
+            "the heartbeat must name the epoch the request just established"
+        );
+
+        // The cron that follows has nothing to recover from, so the epoch stays
+        // where the request put it.
+        let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        assert_eq!(
+            kv_text("ledger:epoch")
+                .expect("an epoch")
+                .trim()
+                .parse::<u64>()
+                .expect("a unix second"),
+            established,
+            "a first cron after a first request is not a recovery and must not restart the warm-up"
+        );
+    }
+
+    #[tokio::test]
+    async fn records_the_mint_under_the_parent_it_used() {
+        let _t = start().await;
+        // Every test in the run shares one local namespace, so the key this
+        // request writes is the one that wasn't there a moment ago.
+        let before_keys: std::collections::BTreeSet<String> = ledger_keys().into_iter().collect();
+        let before = now();
+
+        let res = job_token(&state_repo("state-and-deploy", json!({})), &[]).await;
+        assert_eq!(res.status, 200, "{}", res.text);
+
+        let parent = r2_bodies()[0]["parentAccessKeyId"]
+            .as_str()
+            .expect("the R2 call names its parent")
+            .to_string();
+        let ttl = r2_bodies()[0]["ttlSeconds"].as_f64().expect("a ttl") as u64;
+
+        let written: Vec<String> = ledger_keys()
+            .into_iter()
+            .filter(|k| !before_keys.contains(k))
+            .collect();
+        assert_eq!(written.len(), 1, "one mint, one key: {written:?}");
+        let key = &written[0];
+
+        // child:<parent>:<10 digits>:<mint id>
+        let rest = key
+            .strip_prefix(&format!("child:{parent}:"))
+            .unwrap_or_else(|| panic!("{key} should be recorded under the parent R2 was given"));
+        let (digits, mint) = rest.split_at(10);
+        let expires: u64 = digits.parse().expect("ten digits of expiry");
+        assert!(
+            mint.starts_with(':') && mint.len() > 1,
+            "a mint id should follow: {key}"
+        );
+
+        // It must outlast the credential, which R2 stamps when it handles the
+        // request — after this key was written.
+        assert!(
+            expires >= before + ttl,
+            "{expires} should cover a credential minted at or after {before} living {ttl}s"
+        );
+        // And not by so much that it holds a rotation up for no reason.
+        assert!(expires <= now() + ttl + 120, "{expires} is too far out");
+    }
+
+    /// Rotation has to be additive on the broker's side too.
+    ///
+    /// A deployment that never opted in doesn't get the ledger binding, and
+    /// without it the broker must behave exactly as one from before the ledger
+    /// existed: mint the R2 credential, write nothing to Workers KV, and take
+    /// nothing out of the Free plan's thousand writes a day. Keeping a ledger
+    /// is not free — it is a write on the request's own path that fails the
+    /// request when it fails — and nobody who declined rotation should pay it.
+    ///
+    /// `BROKER_UNROTATED` is the same build under
+    /// `wrangler.unrotated.toml`, sharing this one's KV namespace so the keys
+    /// it must not have written are the keys this test can look for.
+    #[tokio::test]
+    async fn keeps_no_ledger_at_all_without_the_binding_that_opts_in() {
+        let _t = start().await;
+        kv_delete("ledger:epoch");
+        assert_eq!(
+            kv_text("ledger:epoch"),
+            None,
+            "the epoch has to be gone before this proves anything"
+        );
+        let before: std::collections::BTreeSet<String> = ledger_keys().into_iter().collect();
+
+        // The same exchange that writes a ledger key on a rotating deployment.
+        let res = job_token_at(
+            BROKER_UNROTATED,
+            &state_repo("state-and-deploy", json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            res.status, 200,
+            "the credential is still minted, and nothing about the request changes: {}",
+            res.text
+        );
+        assert_eq!(
+            r2_bodies().len(),
+            1,
+            "it really did mint an R2 credential, so the write it skipped was the ledger's"
+        );
+
+        assert_eq!(
+            ledger_keys()
+                .into_iter()
+                .filter(|key| !before.contains(key))
+                .collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "a broker with no ledger binding must not record mints"
+        );
+        assert_eq!(
+            kv_text("ledger:epoch"),
+            None,
+            "nor claim the ledger reaches back to now, which would tell a \
+             rotator its records were complete when it keeps none"
+        );
+    }
+
     #[tokio::test]
     async fn refuses_without_calling_cloudflare_when_a_claim_cant_be_used_in_the_prefix() {
         let t = start().await;
@@ -418,8 +861,27 @@ mod token_exchange_for_jobs_with_a_bucket {
         let t = start().await;
         let res = job_token(&state_repo("state", json!({})), &[]).await;
         let expires_at = res.json()["expires_at"].clone();
+
+        // The mint ID ties this line to the ledger key written just before the
+        // credential was minted, so an operator can tell which request is
+        // holding up a rotation. It is different every time, so it is checked
+        // for shape and then set aside — the rest of the line still has to
+        // match exactly, which is what stops a credential quietly appearing
+        // in it.
+        let mut line = t.audit("r2.issued").await.unwrap();
+        let mint = line
+            .as_object_mut()
+            .expect("the audit line is an object")
+            .remove("mint")
+            .expect("the line should carry a mint id");
+        let mint = mint.as_str().expect("the mint id is a string");
+        assert!(
+            mint.len() == 36 && mint.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "the mint id should be opaque, and no part of any credential: {mint}"
+        );
+
         assert_eq!(
-            t.audit("r2.issued").await.unwrap(),
+            line,
             json!({
                 "level": "INFO",
                 "event": "r2.issued",
@@ -1003,6 +1465,118 @@ async fn the_scheduled_cleanup_deletes_only_expired_broker_tokens() {
             .requests
             .iter()
             .any(|r| r.method == "GET" && r.path.ends_with("/tokens"))
+    );
+}
+
+/// The cron is what makes the heartbeat mean anything. It fires whether or not
+/// the broker is serving requests, so an idle-but-current deployment keeps
+/// saying it is still recording — which is exactly the case a `child:` listing
+/// cannot tell apart from a broker that records nothing.
+///
+/// Written before the token cleanup, deliberately: the cleanup talks to
+/// Cloudflare and can fail on its own, and a heartbeat behind it would lapse
+/// every time it did, stopping rotation for a reason that has nothing to do
+/// with the ledger.
+#[tokio::test]
+async fn refreshes_the_heartbeat_on_every_cron_run() {
+    let _t = start().await;
+
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let first = kv_text("ledger:alive").expect("the cron should say the ledger is still kept");
+    let first: u64 = first.trim().parse().expect("a unix second");
+    assert!(first <= now() + 1, "the heartbeat {first} is in the future");
+
+    // The value is the epoch this run confirmed, not a timestamp of its own.
+    // That is what lets the rotator read "how far back do the records reach"
+    // and "are they still being kept" as one fact rather than two it has to
+    // pair up across separate reads.
+    assert_eq!(
+        kv_text("ledger:epoch").as_deref().map(str::trim),
+        Some(first.to_string().as_str()),
+        "the heartbeat should name the epoch it certifies"
+    );
+
+    // Unlike the epoch, this one is rewritten every time. A key that is only
+    // ever created says nothing about whether the broker that created it is
+    // still the one running. Compared rather than required to differ, since
+    // two runs this close together can share a second.
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let second: u64 = kv_text("ledger:alive")
+        .expect("the heartbeat should still be there after a second run")
+        .trim()
+        .parse()
+        .expect("a unix second");
+    assert!(
+        second >= first,
+        "the heartbeat went backwards: {second} < {first}"
+    );
+}
+
+/// Detecting that recording stopped is only half of it. Coming back is the
+/// half that can revoke live credentials: the epoch still names a moment long
+/// past, so the first turn after a current broker returns would read the
+/// records as complete — while credentials minted during the gap, by a broker
+/// that recorded none of them, can still be live for up to a day.
+///
+/// So a cron run that finds no heartbeat over a real epoch moves the epoch to
+/// now, and the warm-up starts again from the moment recording demonstrably
+/// resumed.
+#[tokio::test]
+async fn restarts_the_warm_up_when_recording_resumes_after_a_gap() {
+    let _t = start().await;
+
+    // A broker that has been recording since well before the warm-up would
+    // have cleared: left alone, the next turn rolls against these records.
+    let settled = now() - 3 * 24 * 60 * 60;
+    kv_put("ledger:epoch", &settled.to_string());
+
+    // The gap: a broker that keeps no ledger ran for long enough that the
+    // heartbeat lapsed. Deleted rather than waited out — a KV TTL is minutes
+    // at the shortest.
+    kv_delete("ledger:alive");
+
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+
+    let after: u64 = kv_text("ledger:epoch")
+        .expect("an epoch")
+        .trim()
+        .parse()
+        .expect("a unix second");
+    assert!(
+        after > settled as u64,
+        "the epoch should have been moved to the moment recording resumed, not left at {settled}"
+    );
+    assert!(
+        after.abs_diff(now() as u64) < 300,
+        "the new epoch {after} should be about now, so the warm-up starts over"
+    );
+    assert_eq!(
+        kv_text("ledger:alive")
+            .expect("the heartbeat should be writing again")
+            .trim()
+            .parse::<u64>()
+            .expect("a unix second"),
+        after,
+        "the heartbeat must certify the epoch the recovery just established, or a turn reading \
+         the two could pair this with the epoch from before it"
+    );
+
+    // And the run after that leaves it alone: the heartbeat is there, so there
+    // is no gap to recover from, and an epoch that kept moving would hold the
+    // rotation in a warm-up it never leaves.
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(
+        kv_text("ledger:epoch")
+            .expect("an epoch")
+            .trim()
+            .parse::<u64>()
+            .expect("a unix second"),
+        after,
+        "an uninterrupted run must not move the epoch"
     );
 }
 

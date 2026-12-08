@@ -88,6 +88,110 @@ If a stored secret is acceptable to you, it's less to run.
 3. **Deploy the broker** with the [Terraform module](deployment/terraform), on workers.dev (a custom domain is optional), then check that `<url>/health/ready` returns `200`: the policy was accepted and the secrets can be read.
 4. **Add the action** to a job with `permissions: id-token: write`. See the [action's README](action).
 
+## Upgrading to a release with the mint ledger
+
+**If you don't use token rotation, nothing changes.** The broker is bound to
+the mint ledger only when the Terraform module's `token_rotation` is set, and
+without that binding it keeps no ledger: no extra Workers KV reads or writes,
+no request that can fail for a reason that didn't exist before, and nothing
+taken out of the Free plan's write allowance. Rotation is additive on both
+sides — opting in is what turns the ledger on, exactly as deploying the
+rotator at all is what turns rotation on.
+
+The rest of this section is about deployments that do opt in.
+
+Token rotation decides a slot is safe to roll by reading the *mint ledger*: a
+Workers KV key the broker writes before each R2 mint. Only brokers from this
+release onward write it, and a credential handed out by an older one is
+recorded nowhere — Cloudflare lists no R2 temporary credentials, so it cannot
+be found or backfilled.
+
+**You do not have to time anything.** Enabling rotation creates the
+`ledger:epoch` key holding a placeholder; the broker turns that into a real
+timestamp and leaves it alone — on each recorded mint, and on its hourly cron,
+so even a deployment serving no requests gets one.
+
+The rotator then refuses to **roll** any slot until that timestamp is 24 hours
+and five minutes old: the broker's own ceiling on `max_ttl`, and so the longest
+an unrecorded credential can still be alive, plus room for a request that was
+still running on the previous version.
+
+Counted from your `apply`, the wait is that plus however long the broker takes
+to mark the key — the next exchange it serves, or its next hourly cron,
+whichever comes first. So budget about 25 hours, not 24. The first rotation
+just waits, logging `rotation.ledger_warming` until it clears.
+
+**The idle slot won't expire while it waits.** A turn that cannot roll still
+*extends* the standby when it comes within a rotation's runway of expiring,
+logging `rotation.slot_extended` — extending moves `expires_on` and kills
+nothing, so none of the reasons a roll is held back apply to it. That matters
+because the warm-up sits in front of a deployment's very first flip and no
+lifetime budget accounts for it: at `every = 24h` a pair created with exactly
+the minimum `lifetime` would otherwise have its second slot expire about an
+hour before it was ever prepared, and an expired token cannot be revived.
+
+The *active* slot is deliberately never written for upkeep — its timestamp is
+the clock the whole rotation rate is counted from — so **give the token the
+secret currently holds enough life to reach the first flip**, roughly the
+warm-up plus one `every`. Using the `lifetime` you configure is the simple
+answer. Both slots get a full lifetime from their first preparation onward, and
+`rotation.slot_running_out` warns a whole runway before any of it matters.
+
+> [!IMPORTANT]
+> **Rolling the broker back through Terraform is refused, not survived.** The
+> rotator and the mint ledger ship from one release tag, so a release old
+> enough to keep no ledger is also a release with no rotator in it. Point
+> `release_tag` at one with `token_rotation` set and the plan fails before
+> anything is deployed, naming the assets the release is missing.
+>
+> **Deploying the broker outside Terraform is caught too, just later.** A
+> `wrangler deploy`, a dashboard upload or a local build can put a pre-ledger
+> broker under a live rotator, and the module cannot see any of them. What
+> notices is the broker's hourly cron: a current broker refreshes a
+> `ledger:alive` key that lives for three periods, and a broker that keeps no
+> ledger doesn't, so the key lapses within about three hours. The rotator then
+> declines to roll and logs `rotation.ledger_stopped` every turn until a broker
+> that keeps records is back.
+>
+> Putting a current broker back is handled as well, and that half matters more:
+> the first cron run that finds no heartbeat over a real epoch moves the epoch
+> to now and logs `ledger.recording_resumed`, so the warm-up starts again from
+> the moment recording demonstrably resumed. Without that, recovery would read
+> the old settled epoch as "records are complete" and roll against credentials
+> the rolled-back broker never recorded.
+>
+> That is also why rotation stalls if the broker is simply *down* for several
+> hours — the same signal, the same safe direction, and it costs a fresh
+> warm-up on the way back. It is a stall, so `rotation.ledger_stopped` is worth
+> an alert. The standby doesn't run down while it lasts: a stalled turn still
+> extends it.
+>
+> **A gap shorter than three hours leaves no trace, and that one is yours.** If
+> a pre-ledger broker served requests for less time than the heartbeat's own
+> lifetime, the key never lapses and nothing can tell it happened. Delete the
+> epoch by hand to restart the warm-up:
+>
+> ```sh
+> npx wrangler kv key delete --remote --namespace-id <the ledger namespace> ledger:epoch
+> ```
+>
+> `--remote` is not optional. Wrangler v4 made `--local` the default for every
+> `kv key` command, so without it this deletes a key in local storage, reports
+> success, and leaves production exactly as it was — which here means the
+> rotator still believes records nobody kept.
+>
+> **Turning rotation off and on again needs none of this either.** The module
+> owns `ledger:epoch`, so disabling rotation destroys the key and re-enabling
+> starts the warm-up over.
+
+Once you have opted in, the broker writes one KV key per R2 mint, and **a
+failed write fails the request**. On the Workers Free plan that spends from the
+1,000-writes-a-day allowance, capping the broker at 1,000 R2 credentials a day.
+It also writes one `ledger:alive` key an hour from its cron — 24 a day, which
+is noise against that allowance but is counted here for completeness. On a paid
+plan the whole thing is noise. This is the price of rotation, and it is charged
+only to deployments that asked for it.
+
 ## Development
 
 Everything runs inside the dev shell: `nix develop`, or the Dev Container.
@@ -97,10 +201,11 @@ Everything runs inside the dev shell: `nix develop`, or the Dev Container.
 (cd crates/cloudflare-sts-sdk/openapi && npm ci && npm run generate)   # the OpenAPI document, after editing the .tsp
 cargo fmt --all --check && cargo test                                    # the crates' unit tests
 crates/cloudflare-sts-api/tests/run.sh                                 # the broker end to end, under wrangler dev
+crates/cloudflare-sts-cron/tests/run.sh                                # the rotator end to end, under wrangler dev
 (cd deployment/terraform && tofu test)                                   # the Terraform module
 ```
 
-Releases are cut by release-please from Conventional Commits. Each release is tagged `vX.Y.Z` and attaches the broker's `index.js`, `index_bg.wasm.base64` and their `SHA256SUMS`. Pin the action to a release tag or its commit SHA: before 1.0 there is no floating major tag, because minor releases may break.
+Releases are cut by release-please from Conventional Commits. Each release is tagged `vX.Y.Z` and attaches the broker's `index.js` and `index_bg.wasm.base64`, the rotator's as `cron-index.js` and `cron-index_bg.wasm.base64`, and one `SHA256SUMS` over all four. Pin the action to a release tag or its commit SHA: before 1.0 there is no floating major tag, because minor releases may break.
 
 ## License
 

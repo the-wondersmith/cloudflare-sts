@@ -108,8 +108,107 @@ variable "worker_name" {
   default     = "cloudflare-sts-api"
 }
 
+variable "rotator_worker_name" {
+  type        = string
+  description = "Cloudflare Worker script name for the rotator, when token_rotation is set."
+  default     = "cloudflare-sts-cron"
+}
+
+variable "rotator_worker_dir" {
+  type        = string
+  description = "Path to a locally built rotator: a directory with index.js and index_bg.wasm, as worker-build --release writes them. Deploys it instead of downloading a release. Defaults, when worker_dir is set, to the same build directory under the sibling crate: a worker_dir of .../crates/cloudflare-sts-api/build makes this .../crates/cloudflare-sts-cron/build."
+  default     = null
+}
+
 variable "worker_compatibility_date" {
   type        = string
   description = "Workers runtime compatibility date."
   default     = "2026-08-15"
+}
+
+variable "token_rotation" {
+  type = object({
+    every                    = optional(string, "30m")
+    lifetime                 = optional(string, "7d")
+    accept_overlapping_turns = optional(bool, false)
+    slots = object({
+      a = string
+      b = string
+    })
+    rotator_token_secret = object({
+      secret_store_id = string
+      secret_name     = string
+    })
+  })
+  description = <<-EOT
+    Roll the broker's Cloudflare token, with a second Worker that runs on a cron and serves no requests. Leave it null and nothing is deployed and nothing changes.
+
+    `slots` are the IDs of two Cloudflare API tokens you create by hand, once. The rotator alternates between them: whichever one the broker is using is left strictly alone, and the idle one is rolled, given a fresh expiry, and written into `cloudflare_token_secret`. Both must carry exactly the permissions the broker needs, and they must grant the same things as each other — the rotator refuses to touch either while they differ, so that editing them is safe.
+
+    You create them by hand because nothing else can: a Cloudflare token may not grant "Account API Tokens Write" to a token it creates, so a rotator that minted its own successors could never give them the permission to go on rotating.
+
+    `every` is a floor on how often the active slot is replaced, not a promise. A slot can only be rolled once every R2 credential it fathered has expired, which takes up to the longest `max_ttl` in your policy, so the period that actually happens is the longer of the two. Setting `every` below that is a way of saying "as often as draining allows".
+
+    `lifetime` is how long each slot is given when it is prepared. It is not the leak-healing knob — a leaked value dies when its slot is next rolled, whatever this is — it is how long the rotator may be *dead* before a slot expires. An expired token cannot be revived, and both slots would have to be replaced by hand, so leave plenty of room.
+
+    `accept_overlapping_turns` is refused unless you need `every` below 15m. Nothing serializes rotation turns, so two can in principle run at once and the second's roll can revoke credentials the first just published. A Cron Trigger invocation is capped at fifteen minutes of wall time, so at `every` of 15m or more a second turn cannot start while the first is still alive and that race is unreachable. Below fifteen minutes it is reachable again, and this is how you say you know. It is worth asking first whether a shorter period buys anything: the real rotation rate is already the longer of `every`, your longest `max_ttl`, and the two-minute ledger barrier.
+
+    `rotator_token_secret` is a Secrets Store secret holding the rotator's own Cloudflare token — deliberately not the broker's. It needs "Account API Tokens Write" and "Secrets Store Write", and nothing else: rolling a token in place never restates its policies, so the rotator never needs the broker's own permissions. Keeping it separate is the point, so the credential that may write Secrets Store is never the one read on a public request.
+
+    Before switching this on, write one slot's value into `cloudflare_token_secret` with the comment the rotator's README gives. That comment is how it knows which slot the secret holds, and it refuses to run rather than guess.
+  EOT
+  default     = null
+
+  # Shape only. The numeric bounds are preconditions on the rotator's Worker
+  # version, where the parsed durations are in hand: a validation block may
+  # only refer to its own variable.
+  #
+  # Every one of these is written `var.token_rotation == null ? true : ...`
+  # rather than `var.token_rotation == null || ...`, and that is not a style
+  # choice. `||` does not short-circuit on Terraform 1.9, the floor this module
+  # declares: both operands are evaluated, so the right-hand side reaches
+  # `.slots` on a null and the plan dies with "Attempt to get attribute from
+  # null value" — on the *default*, breaking every deployment that never asked
+  # for rotation at all. The conditional operator does short-circuit there, on
+  # 1.9 and since. Some of these would survive `||` anyway, because `can` and
+  # `try` swallow the error, but relying on that leaves the next validation
+  # someone copies into here a plan-breaking bug.
+  validation {
+    condition = var.token_rotation == null ? true : can(regex(
+      "^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.token_rotation.every
+    ))
+    error_message = "token_rotation.every must be a duration such as 30m or 1h."
+  }
+
+  validation {
+    condition = var.token_rotation == null ? true : can(regex(
+      "^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$", var.token_rotation.lifetime
+    ))
+    error_message = "token_rotation.lifetime must be a duration such as 7d."
+  }
+
+  validation {
+    condition     = var.token_rotation == null ? true : try(trimspace(var.token_rotation.every) != "", false)
+    error_message = "token_rotation.every must not be empty."
+  }
+
+  validation {
+    condition     = var.token_rotation == null ? true : try(trimspace(var.token_rotation.lifetime) != "", false)
+    error_message = "token_rotation.lifetime must not be empty."
+  }
+
+  validation {
+    condition = var.token_rotation == null ? true : alltrue([
+      for id in [var.token_rotation.slots.a, var.token_rotation.slots.b] :
+      can(regex("^[0-9a-f]{32}$", id))
+    ])
+    error_message = "token_rotation.slots.a and .b must be Cloudflare token IDs: 32 lowercase hex characters."
+  }
+
+  # Two names for one token would read as a working rotation right up until
+  # the first preparation rolled the token the broker is using.
+  validation {
+    condition     = var.token_rotation == null ? true : var.token_rotation.slots.a != var.token_rotation.slots.b
+    error_message = "token_rotation.slots.a and .b must be two different tokens."
+  }
 }

@@ -1,0 +1,43 @@
+[package]
+name = "cloudflare-sts-cron"
+version = "0.1.0"
+edition = "2024"
+authors = ["iamralch"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# No `http` or `axum`: this Worker has no `fetch` handler and serves no
+# requests at all. The cron is the only thing that reaches it.
+worker = "0.9"
+
+# The Cloudflare API: account tokens. Not `r2` — the rotator never mints
+# credentials, it only rolls the two tokens that father them.
+cloudflare = { git = "https://github.com/cf-contrib/cloudflare-rs", rev = "8302809e0b8e07c97a9cacf90d6825a0ac96bbaa", features = ["accounts", "client"] }
+
+# The settings var, and Secrets Store's answers.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# `issued_on` and `expires_on`, as the tokens API hands them over.
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+
+# Logs, as JSON lines to the console, which Workers Logs indexes.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+tracing-web = "0.1"
+
+[dev-dependencies]
+# The integration tests' stand-in for Cloudflare's API, served over axum on
+# tokio, and their calls to the Worker over reqwest.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[features]
+# Opt-in integration tests which require `wrangler dev` running locally.
+integration = []
+# For the integration tests, never a release: points the Worker at the tests'
+# stand-in for Cloudflare's API instead of Cloudflare.
+stand-ins = []

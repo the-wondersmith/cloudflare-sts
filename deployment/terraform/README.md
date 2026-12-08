@@ -322,6 +322,14 @@ curl -fsSL https://github.com/cf-contrib/cloudflare-sts/releases/download/v0.23.
 
 Set `release_tag = "latest"` to track the newest release instead.
 
+With `token_rotation` set, `release_tag` must name a release that carries the
+rotator. The rotator and the broker's mint ledger ship from one tag, so a
+release without the rotator is also a broker that records none of the R2
+credentials it mints — and rotation reads exactly those records to decide when
+a slot is safe to roll. The module checks the release's assets by name and
+fails the plan if they aren't there, so rolling the broker back under a live
+rotator is refused rather than silently unsafe.
+
 Upgrading from 0.22: the Worker no longer has a signing key, so delete any
 `signing_key_secret` you passed and the secret it named, and drop `audience`
 from profiles (use `access` to reach an application behind Access). A provider
@@ -348,6 +356,17 @@ cd crates/cloudflare-sts-api
 worker-build --release   # worker_dir = ".../crates/cloudflare-sts-api/build"
 ```
 
+With `token_rotation` set, build the rotator too. `rotator_worker_dir` defaults
+to the same build directory under the sibling crate — `worker_dir` of
+`.../crates/cloudflare-sts-api/build` makes it
+`.../crates/cloudflare-sts-cron/build` — so a pair built in place needs nothing
+said about it:
+
+```sh
+cd crates/cloudflare-sts-cron
+worker-build --release
+```
+
 ## Inputs
 
 | Variable | Required | Default | Description |
@@ -365,6 +384,321 @@ worker-build --release   # worker_dir = ".../crates/cloudflare-sts-api/build"
 | `checksums_sha256` | no | `null` | Expected SHA-256 of the release's `SHA256SUMS`. |
 | `worker_name` | no | `cloudflare-sts-api` | Worker script name. |
 | `worker_compatibility_date` | no | `2026-08-15` | Workers compatibility date. |
+| `token_rotation` | no | `null` | Roll the broker's Cloudflare token, with a second cron-only Worker. `{ every?, lifetime?, accept_overlapping_turns?, slots, rotator_token_secret }`. See [Rotating the broker's token](#rotating-the-brokers-token). |
+| `rotator_worker_name` | no | `cloudflare-sts-cron` | Worker script name for the rotator. |
+| `rotator_worker_dir` | no | the same build directory under `cloudflare-sts-cron` | A local build of the rotator to deploy instead of a release. |
+
+## Rotating the broker's token
+
+The broker's Cloudflare token is its one credential with no end. Set
+`token_rotation` and the module deploys a second Worker, the **rotator**, which
+alternates the broker between two tokens you create. Leave it `null` and
+nothing is deployed and nothing changes.
+
+```hcl
+token_rotation = {
+  every    = "30m" # how often the active token is replaced; the cron is generated from this
+  lifetime = "7d"  # how long each one is given when it is prepared
+
+  # Two tokens you create by hand, once. See below.
+  slots = {
+    a = "<token-id>"
+    b = "<token-id>"
+  }
+
+  # The rotator's own token. NOT the broker's, and neither slot.
+  rotator_token_secret = {
+    secret_store_id = "<secrets-store-id>"
+    secret_name     = "cloudflare-sts-rotator-token"
+  }
+}
+```
+
+### Why two tokens, and why you make them
+
+Only one is in the secret at a time. The rotator rolls the *idle* one, pushes
+its expiry out, writes it into the secret, and they swap. The token the broker
+is holding is never written to.
+
+You create them because nothing else can. A Cloudflare token may not grant
+**Account API Tokens Write** to a token it creates, so a rotator that minted its
+own successors could never give them the permission to go on rotating. Rolling
+in place avoids the problem completely: the policies come along untouched, so
+nothing is ever being granted.
+
+Both must carry exactly the permissions the broker needs, and **both must grant
+the same things as each other**. The rotator refuses to touch either while they
+differ — that's what makes editing them safe — but a pair that never matches
+never rotates.
+
+### It gets its own token, on purpose
+
+Writing Secrets Store needs **Secrets Store Write**, and the point of a
+separate Worker is that the permission doesn't land on the credential the
+broker reads on every public request. `rotator_token_secret` must therefore be
+a different secret from `cloudflare_token_secret`; the module refuses a plan
+where they're the same.
+
+The rotator's token needs **Account API Tokens Write** and **Secrets Store
+Write**, and nothing else. It does *not* need the broker's own permissions:
+rolling a token in place never restates its policies.
+
+```sh
+wrangler secrets-store secret create "$STORE_ID" \
+  --name cloudflare-sts-rotator-token --scopes workers --remote
+```
+
+It must also not *be* either slot — rolling the token it is calling with would
+cut it off from Cloudflare with nothing able to put it back. The module can't
+check that, because Secrets Store names the token and its ID is never in
+Terraform's hands, so the rotator asks `tokens/verify` who it is and refuses
+the turn itself.
+
+### Write the secret once, with a comment
+
+This is a one-time step, and rotation won't start without it.
+
+The rotator cannot read a secret's value — Secrets Store doesn't hand values
+back, which is the point of it. So the secret's **comment** is how it knows
+which of the two slots the broker is currently using:
+
+```
+active slot <slot id> — written with the value by cloudflare-sts-cron, do not edit
+```
+
+Put one slot's value into `cloudflare_token_secret`, and set that comment naming
+the slot you used. For a secret that doesn't exist yet:
+
+```sh
+wrangler secrets-store secret create "$STORE_ID" \
+  --name cloudflare-sts-cloudflare-token --scopes workers --remote \
+  --comment "active slot $SLOT_A_ID — written with the value by cloudflare-sts-cron, do not edit"
+```
+
+or, for one that does — `secret list` gives you the `--secret-id`:
+
+```sh
+wrangler secrets-store secret update "$STORE_ID" --secret-id "$SECRET_ID" --remote \
+  --comment "active slot $SLOT_A_ID — written with the value by cloudflare-sts-cron, do not edit"
+```
+
+Leave `--value` off both and wrangler prompts for it, which keeps the token out
+of your shell history.
+
+Until the comment is there, the rotator changes nothing and says so every turn —
+it will not guess, because guessing wrong is a one-in-two chance of rolling the
+live credential.
+
+From then on the rotator writes that comment itself, in the same `PATCH` as the
+value. Secrets Store applies a patch whole or refuses it whole, so the value
+and the record of which slot it came from can never come apart. That one field
+is why the rotator keeps no state of its own.
+
+> If you later write the secret by hand, set the comment too. A `PATCH`
+> carrying only a value keeps the comment it finds, leaving the marker naming
+> the wrong slot. Nothing detects that directly — but the slot it wrongly calls
+> idle is the one the broker is really minting from, so the drain check refuses
+> it and the rotation stalls rather than killing a live credential.
+
+### The mint ledger
+
+Rolling a token kills every R2 credential it fathered, immediately, and
+Cloudflare offers no way to list or revoke those credentials. So the broker
+records each one before it mints, in the KV namespace it already keeps its
+policy in, and the rotator reads those records to tell when a slot is safe to
+roll.
+
+This is the broker's only part in rotation, and the only change turning it on
+makes to the broker at all. Leaving `token_rotation` unset leaves the broker
+exactly as it was: the module adds the `CLOUDFLARE_STS_API_LEDGER_KV` binding
+only when rotation is configured, and a broker without it keeps no ledger, so
+neither of the costs below is charged to a deployment that didn't ask for
+rotation. Setting `token_rotation` adds the binding in the same apply that
+creates the rotator, so the two never disagree about whether a ledger is being
+kept.
+
+Alongside it the module binds `CLOUDFLARE_STS_API_LEDGER_HEARTBEAT`, the
+lifetime of the `ledger:alive` key the broker refreshes on each hourly cron to
+say it is still keeping records. The value is derived from the broker's own
+cron period rather than configured — three periods, so two runs can be missed
+before it lapses — because a lifetime that didn't follow the cadence refreshing
+it would either expire under a healthy broker or outlive a dead one. The broker
+refuses to start if this is missing while the namespace is bound.
+
+**Turning rotation off and on again is safe, and needs nothing from you.** The
+module owns the `ledger:epoch` key — the marker saying how far back the
+broker's records reach — so disabling rotation destroys it along with the
+rotator. That matters because a broker without the ledger binding goes on
+minting R2 credentials and recording none of them: an epoch that survived the
+disabled interval would tell a re-enabled rotator its records were complete
+across a stretch where nothing was written, and it would roll a slot whose
+credentials from that stretch are still live. Destroying the key means
+re-enabling always starts the 24-hour warm-up over, with no threshold to tune
+and nothing to remember.
+
+Two things follow:
+
+- **A failed ledger write fails the request.** A credential the rotator can't
+  see is one it's free to kill at any moment.
+- **On the Workers Free plan this caps the broker at 1,000 R2 credentials a
+  day** — one KV write each, against a 1,000/day limit that resets at 00:00
+  UTC. On a paid plan it's 1M/month included, then $5/million.
+
+### Bounds
+
+Mirrored from the rotator's own guardrails, so a bad setting is a plan error
+rather than a Worker that refuses its settings an hour later:
+
+- `every` at least `1m`, and at least `15m` unless
+  `accept_overlapping_turns` is set.
+- `lifetime` more than `2 × (every + 24h) + 5m`, and at most `365d`.
+- `slots.a` and `slots.b` are token IDs, and are not the same token.
+
+The `lifetime` bound is the one that matters. Each slot is written only at its
+own preparation, and **two** flips sit between one preparation and the next —
+the other slot's, then its own. Either can sit waiting for a drain before it
+can happen, and the `24h` is the broker's own cap on a profile's `max_ttl`,
+which bounds that wait. So both waits have to be paid for, not one: at a
+half-hour period that is about 49 hours, and a 26h `lifetime` — which clears a
+one-drain budget comfortably — leaves a slot expiring before anything can write
+to it again.
+
+A slot that runs out in between **expires, and an expired token cannot be
+revived** — `PUT` answers `Token not found` while `GET` still describes it — so
+both would have to be built again by hand.
+
+The error message names a duration that would have worked.
+
+### The 15-minute floor, and how to go below it
+
+Nothing serializes rotation turns. Two running at once can both decide to
+prepare the same slot, and the dangerous part is the *roll*: if the other turn
+published that slot first and the broker has minted from it, the roll revokes
+those credentials.
+
+What rules that out is the platform, not this module. A Cron Trigger
+invocation is capped at **fifteen minutes of wall time** — the runtime ends
+the turn there whatever it was doing — so a second turn cannot start while the
+first is still alive. At `every` of 15m or more, including the 30m default,
+two turns never overlap and the race is unreachable rather than merely narrow.
+
+Below fifteen minutes it is reachable again, so the module refuses the plan
+unless you say you know:
+
+```hcl
+token_rotation = {
+  every                    = "10m"
+  accept_overlapping_turns = true
+  # ...
+}
+```
+
+Check first that it buys anything. The rate that actually happens is the
+longer of `every`, your longest `max_ttl`, and the two-minute ledger barrier,
+so a shorter `every` does nothing at all unless your credentials are
+short-lived too. Where it is a real setting — a small `max_ttl` and a genuine
+need to roll faster — this is how to ask for it.
+
+### `every` is the cron
+
+The cron trigger is generated from `every`, so there is no second place for the
+period to be written and no way for the two to disagree. `every = "30m"`
+produces `10,40 * * * *`; `"1h"` produces `40 * * * *`; `"6h"` produces
+`40 0,6,12,18 * * *`. The `:40` offset keeps it clear of the broker's hourly
+cleanup at `:17`.
+
+That constrains what `every` can be: a whole number of minutes dividing an hour
+(`1m`, `2m`, `5m`, `10m`, `15m`, `20m`, `30m`) or of hours dividing a day (`1h`,
+`2h`, `3h`, `4h`, `6h`, `8h`, `12h`, `24h`). Anything else is refused at plan
+time rather than quietly rounded to whatever the trigger happened to say.
+
+It remains a **ceiling, not a promise**. A slot can only be rolled once every
+credential it fathered has expired, which takes up to your longest `max_ttl`
+after it stops being active, and no flip happens within two minutes of the
+previous handover regardless — the ledger is eventually consistent, and that
+is how long a mint made just before that handover may take to become visible.
+So the period that actually happens is `max(every, max_ttl, 2m)`, and setting
+`every` below either is a way of saying "as often as draining allows" — the
+rotator logs the deferral rather than treating it as a fault.
+
+### Changing which secret the broker uses
+
+Nothing special. The rotator keeps no record of which secret it was pointed at,
+because it keeps no records at all — it reads the secret the settings name, and
+acts on what the comment says. Point `cloudflare_token_secret` somewhere else
+and the next turn simply reads the new one.
+
+The new secret does need the comment, as above. A secret with no marker is one
+the rotator refuses rather than guesses at.
+
+### Watch for this one line
+
+```
+{"event":"rotation.slot_running_out","slot":"...","hours_left":...}
+```
+
+A slot that is no longer being rotated will eventually expire, and that is
+unrecoverable. This fires on every turn where it's true — including frozen and
+draining ones, which is exactly when it creeps up — and a full rotation-runway
+before the token actually dies, so at normal settings it's days of warning.
+
+### Upgrading an existing deployment
+
+Two applies, in this order:
+
+```sh
+tofu apply                             # upgrade the broker, token_rotation still null
+tofu apply -var-file=rotation.tfvars   # then add token_rotation
+```
+
+The first is only needed if you're also moving to a release that ships the
+rotator; after that, adding `token_rotation` is a single apply. The rotator has
+no Durable Object, so it deploys in one step — a Worker that binds one can't,
+because the class has to exist before a version can bind it.
+
+Turning rotation on changes nothing about the broker: no new binding, no new
+setting. It records its mints into the namespace it already has, whether or not
+a rotator is reading them — which is why the Free-plan write limit above
+applies either way.
+
+> [!NOTE]
+> **The first rotation after an upgrade waits a day, by itself.**
+>
+> The ledger only knows about mints made by a broker that writes it. If either
+> slot was used by the *previous* version, the credentials it handed out are
+> not in the namespace, and nothing can put them there — they are
+> unenumerable. An empty ledger from such a broker is indistinguishable from a
+> drained slot.
+>
+> This is handled rather than left to you. The broker writes a `ledger:epoch`
+> key and leaves it alone — on each recorded mint, and on its hourly cron, so a
+> deployment serving no requests still gets one. The rotator refuses to
+> **roll** anything until that key is 24 hours and five minutes old: the
+> broker's own ceiling on `max_ttl`, plus room for a request still running on
+> the previous version when the key was written. The standby is kept from
+> expiring while it waits — a turn that cannot roll extends it when it comes
+> within a rotation's runway of its expiry.
+>
+> Counted from the apply that enabled rotation, add however long the broker
+> takes to replace the placeholder this module plants — its next exchange or
+> its next hourly cron — so budget about 25 hours. The wait shows up as
+> `rotation.ledger_warming` and ends on its own.
+>
+> The `lifetime` bound below governs the expiry the rotator *sets*, not the one
+> the hand-made pair starts with, and nothing is extending them during the
+> warm-up. Create them with at least `lifetime` on the clock, or they can
+> expire before the first rotation — which cannot be undone.
+>
+> This assumes the module's own deployment, which puts one version on 100% of
+> traffic. A hand-made gradual rollout leaves the old version minting
+> unrecorded for as long as it lasts; finish one before enabling rotation.
+>
+> You can still skip it the old way — give the rotation two tokens the
+> upgraded broker has used and the old one never did — but you no longer have
+> to time anything.
+
+See the [rotator's README](../../crates/cloudflare-sts-cron) for what it logs
+and what it can't do.
 
 ## Outputs
 
@@ -386,3 +720,63 @@ worker-build --release   # worker_dir = ".../crates/cloudflare-sts-api/build"
   both URL modes and the `hostname` and `zone_id` checks, local artifacts,
   checksums, and the policy built from its variables: what it fills in, what it
   leaves out, and its size.
+
+## Tests
+
+```sh
+cd deployment/terraform
+tofu init && tofu test      # 41 passed
+```
+
+Everything is `command = plan` against mocked providers, so no Cloudflare
+credentials are involved and nothing is created.
+
+### A test that only passes under OpenTofu
+
+`tofu test` passes all 41. `terraform test` fails exactly one —
+`rotator_is_its_own_worker_with_its_own_token` — and it is worth knowing why,
+because the failure says nothing about the module.
+
+That run has four assertions. The one that fails checks the rotator's ledger
+binding points at the *same* KV namespace the broker uses:
+
+```hcl
+condition = anytrue([
+  for b in cloudflare_worker_version.rotator[0].bindings :
+  b.name == "CLOUDFLARE_STS_CRON_LEDGER_KV" && b.type == "kv_namespace" &&
+  b.namespace_id == cloudflare_workers_kv_namespace.policy.id
+])
+```
+
+Terraform (checked on 1.9.8 and 1.17.3) refuses it:
+
+```
+Error: Unknown condition value
+  │ cloudflare_worker_version.rotator[0].bindings is list of object with 4 elements
+  │ cloudflare_workers_kv_namespace.policy.id is a string
+
+Condition expression could not be evaluated at this time. This means you have
+executed a `run` block with `command = plan` and one of the values your
+condition depended on is not known until after the plan has been applied.
+```
+
+Which is correct, and the honest reading is that OpenTofu is the lenient one
+here rather than Terraform being wrong. The namespace does not exist yet at
+plan time, so its `id` is unknown; the binding's `namespace_id` is therefore
+unknown too, and `anytrue` over a list whose only candidate element is unknown
+is itself unknown. Terraform treats an unknown condition as un-evaluable and
+fails the run. OpenTofu 1.13.11 lets it through.
+
+**So: run the suite with `tofu`.** Under `terraform` expect `24 passed, 1
+failed, 16 skipped` — the 16 skips are the runs after the failure, not
+separate problems.
+
+What it would take to fix rather than document: give the KV namespace a known
+`id` at plan time with an `override_resource` block, so the comparison has two
+known operands. That is a change to the test, not to the module, and it has
+not been made — the assertion is pulling its weight under OpenTofu, which is
+what CI runs.
+
+The module itself declares a floor of Terraform/OpenTofu >= 1.9 and is not
+affected: this is a test-harness difference, reachable only by `terraform
+test`, never by `terraform plan` or `apply`.
