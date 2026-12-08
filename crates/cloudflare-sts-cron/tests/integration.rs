@@ -1158,8 +1158,7 @@ async fn extends_a_slot_running_out_while_the_ledger_is_still_warming() {
     {
         let mut world = world();
         world.ready(now() - 2 * HOUR);
-        // Both slots close enough to expiry to be inside the runway.
-        world.expires_at(SLOT_A, now() + 2 * HOUR);
+        // Close enough to expiry to be inside the runway.
         world.expires_at(SLOT_B, now() + 2 * HOUR);
     }
     // An epoch minutes old: no roll is possible for another day.
@@ -1178,13 +1177,46 @@ async fn extends_a_slot_running_out_while_the_ledger_is_still_warming() {
         world.calls("PATCH", "secrets").is_empty(),
         "nothing should be published"
     );
-    for slot in [SLOT_A, SLOT_B] {
-        let expires = world.token(slot).expires_on.expect("an expiry");
-        assert!(
-            (expires - (now() + LIFETIME)).abs() < 5 * MINUTE,
-            "slot {slot} should have been extended about a lifetime out, not left at {expires}"
-        );
+    let expires = world.token(SLOT_B).expires_on.expect("an expiry");
+    assert!(
+        (expires - (now() + LIFETIME)).abs() < 5 * MINUTE,
+        "the standby should have been extended about a lifetime out, not left at {expires}"
+    );
+}
+
+/// The active slot is never written for upkeep, however close to expiry it is.
+///
+/// Its `modified_on` is the rotation's clock — `due_in` counts `every` from
+/// it, and the barrier falls back to it for a secret whose store doesn't date
+/// its writes. An upkeep write would reset both every turn, so the rotation
+/// would never come due and the thing meant to stop a slot expiring would stop
+/// the rotation instead.
+///
+/// It does not need the help. It was given a full `lifetime` at its own
+/// preparation and stops being active within a `runway` of that, which
+/// `lifetime` is required to exceed.
+#[tokio::test]
+async fn never_extends_the_active_slot_even_when_it_is_running_out() {
+    start().await;
+    let flipped_at = now() - 2 * HOUR;
+    {
+        let mut world = world();
+        world.ready(flipped_at);
+        world.expires_at(SLOT_A, now() + 2 * HOUR);
     }
+    seed(&[], Some(now() - 5 * 60)).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_A).is_empty(),
+        "the active slot must not be written for upkeep: its timestamp is the rotation's clock"
+    );
+    assert_eq!(
+        world.token(SLOT_A).modified_on,
+        flipped_at,
+        "the active slot's modified_on is when it was flipped to, and must stay that"
+    );
 }
 
 /// And the same while the broker has stopped keeping the ledger, which is the

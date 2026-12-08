@@ -121,17 +121,21 @@ to mark the key — the next exchange it serves, or its next hourly cron,
 whichever comes first. So budget about 25 hours, not 24. The first rotation
 just waits, logging `rotation.ledger_warming` until it clears.
 
-**The two slot tokens you create by hand won't expire while it waits.** A turn
-that cannot roll still *extends* either slot that comes within a rotation's
-runway of expiring, logging `rotation.slot_extended` — extending moves
-`expires_on` and kills nothing, so none of the reasons a roll is held back
-apply to it. That matters because the warm-up sits in front of a deployment's
-very first flip and no lifetime budget accounts for it: at `every = 24h` a pair
-created with exactly the minimum `lifetime` would otherwise expire about an
-hour before it was ever prepared, and an expired token cannot be revived. Give
-them whatever expiry is convenient; the rotator takes their upkeep from the
-first turn, not the first flip, and warns with `rotation.slot_running_out`
-whenever it has to step in.
+**The idle slot won't expire while it waits.** A turn that cannot roll still
+*extends* the standby when it comes within a rotation's runway of expiring,
+logging `rotation.slot_extended` — extending moves `expires_on` and kills
+nothing, so none of the reasons a roll is held back apply to it. That matters
+because the warm-up sits in front of a deployment's very first flip and no
+lifetime budget accounts for it: at `every = 24h` a pair created with exactly
+the minimum `lifetime` would otherwise have its second slot expire about an
+hour before it was ever prepared, and an expired token cannot be revived.
+
+The *active* slot is deliberately never written for upkeep — its timestamp is
+the clock the whole rotation rate is counted from — so **give the token the
+secret currently holds enough life to reach the first flip**, roughly the
+warm-up plus one `every`. Using the `lifetime` you configure is the simple
+answer. Both slots get a full lifetime from their first preparation onward, and
+`rotation.slot_running_out` warns a whole runway before any of it matters.
 
 > [!IMPORTANT]
 > **Rolling the broker back through Terraform is refused, not survived.** The
@@ -146,14 +150,35 @@ whenever it has to step in.
 > notices is the broker's hourly cron: a current broker refreshes a
 > `ledger:alive` key that lives for three periods, and a broker that keeps no
 > ledger doesn't, so the key lapses within about three hours. The rotator then
-> declines to roll and logs `rotation.ledger_stopped` every turn
-> until a broker that keeps records is back. Nothing to remember and nothing to
-> delete by hand.
+> declines to roll and logs `rotation.ledger_stopped` every turn until a broker
+> that keeps records is back.
+>
+> Putting a current broker back is handled as well, and that half matters more:
+> the first cron run that finds no heartbeat over a real epoch moves the epoch
+> to now and logs `ledger.recording_resumed`, so the warm-up starts again from
+> the moment recording demonstrably resumed. Without that, recovery would read
+> the old settled epoch as "records are complete" and roll against credentials
+> the rolled-back broker never recorded.
 >
 > That is also why rotation stalls if the broker is simply *down* for several
-> hours. It is the same signal and the same safe direction — but it is a stall,
-> so `rotation.ledger_stopped` is worth an alert. The slots don't run down
-> while it lasts: a stalled turn still extends them.
+> hours — the same signal, the same safe direction, and it costs a fresh
+> warm-up on the way back. It is a stall, so `rotation.ledger_stopped` is worth
+> an alert. The standby doesn't run down while it lasts: a stalled turn still
+> extends it.
+>
+> **A gap shorter than three hours leaves no trace, and that one is yours.** If
+> a pre-ledger broker served requests for less time than the heartbeat's own
+> lifetime, the key never lapses and nothing can tell it happened. Delete the
+> epoch by hand to restart the warm-up:
+>
+> ```sh
+> npx wrangler kv key delete --remote --namespace-id <the ledger namespace> ledger:epoch
+> ```
+>
+> `--remote` is not optional. Wrangler v4 made `--local` the default for every
+> `kv key` command, so without it this deletes a key in local storage, reports
+> success, and leaves production exactly as it was — which here means the
+> rotator still believes records nobody kept.
 >
 > **Turning rotation off and on again needs none of this either.** The module
 > owns `ledger:epoch`, so disabling rotation destroys the key and re-enabling

@@ -203,10 +203,11 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
 
 /// Says the ledger is still being kept, as of `now`, for `ttl` seconds.
 ///
-/// Called once per cron run, before anything that can fail for its own
-/// reasons. The order matters: this is the only thing in the scheduled handler
-/// whose *not* happening stops a rotation, so it must not be downstream of a
-/// cleanup that might throw.
+/// Called once per cron run, after [`resume`] and before anything that can
+/// fail for its own reasons. The order matters twice over: `resume` has to see
+/// the key as the *last* run left it, and this is the only thing in the
+/// scheduled handler whose not happening stops a rotation, so it must not sit
+/// downstream of a cleanup that might throw.
 ///
 /// Rewritten every time rather than written once, which is the opposite of
 /// [`mark_epoch`] and the whole point of it. A key that is only ever created
@@ -225,6 +226,70 @@ pub async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
         .execute()
         .await
         .map_err(|why| format!("the ledger heartbeat can't be written: {why}"))
+}
+
+/// Restarts the warm-up when this broker is picking the ledger back up after a
+/// gap, and says whether it did.
+///
+/// # The gap this closes
+///
+/// [`ALIVE`] lapsing stops the rotator rolling, which is the safe direction
+/// while a broker that keeps no ledger is running. But coming *back* is the
+/// part that matters: the epoch still names a moment long past, so the first
+/// turn after a current broker returns would read the records as complete and
+/// roll — while credentials minted during the gap, by a broker that recorded
+/// none of them, can still be live for up to [`CEILING`](crate::service) worth
+/// of their own lifetime. Detecting the gap and then forgetting it happened
+/// would be worse than not detecting it.
+///
+/// So a run that finds no heartbeat, over an epoch that was already real,
+/// moves the epoch to now. The warm-up starts again from the moment recording
+/// demonstrably resumed, which is exactly what the epoch is supposed to mean.
+///
+/// # What it costs when it is wrong
+///
+/// A broker whose cron simply failed for several periods trips this too, and
+/// pays a fresh warm-up for it. That is the conservative direction and it is
+/// cheap now: a turn that cannot roll still extends the standby, so a warm-up
+/// no longer runs any slot down.
+///
+/// # What it cannot see
+///
+/// A gap shorter than the heartbeat's own lifetime never lapses the key, so it
+/// leaves no trace for this to find. That residue is the operator's, and the
+/// README says how to clear it by hand.
+///
+/// # Errors
+///
+/// That Workers KV refused a read or the write. The caller logs it and carries
+/// on; the next run tries again, and until it succeeds the heartbeat is still
+/// absent, so the rotator is still refusing to roll.
+pub async fn resume(kv: &KvStore, now: u64) -> Result<bool, String> {
+    let alive = kv
+        .get(ALIVE)
+        .text()
+        .await
+        .map_err(|why| format!("the ledger heartbeat can't be read: {why}"))?;
+    if alive.is_some() {
+        return Ok(false);
+    }
+    // No heartbeat and no epoch yet is simply a deployment that hasn't started
+    // — `mark_epoch` is what handles that, and moving an epoch that was never
+    // set is not a thing to do.
+    let epoch = kv
+        .get(EPOCH)
+        .text()
+        .await
+        .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
+    if !marked(epoch.as_deref()) {
+        return Ok(false);
+    }
+    kv.put(EPOCH, now.to_string())
+        .map_err(|why| format!("the ledger epoch can't be moved: {why}"))?
+        .execute()
+        .await
+        .map_err(|why| format!("the ledger epoch can't be moved: {why}"))?;
+    Ok(true)
 }
 
 /// An opaque ID that makes one mint's key distinct from another's in the same

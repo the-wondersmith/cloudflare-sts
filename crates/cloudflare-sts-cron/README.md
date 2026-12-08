@@ -108,12 +108,20 @@ Then set `token_rotation` in the Terraform module; see
 > The marker is written both when a mint is recorded and on the broker's
 > hourly cron, so a deployment that serves no requests at all still gets one.
 >
-> Waiting costs the slots nothing. A turn that cannot roll still extends either
-> slot that comes within a rotation's runway of expiring — extending moves
+> Waiting costs the standby nothing. A turn that cannot roll still extends it
+> when it comes within a rotation's runway of expiring — extending moves
 > `expires_on` and kills no credential, so none of the reasons a roll is held
-> back apply to it. Without that, a deployment's first flip could arrive after
-> the pair had already expired, since the warm-up sits in front of it and no
-> lifetime budget accounts for it.
+> back apply to it. Without that, a deployment's second flip could arrive after
+> the slot it was going to prepare had already expired, since the warm-up sits
+> in front of the first flip and no lifetime budget accounts for it.
+>
+> The active slot is never written for upkeep. Its `modified_on` is what `every`
+> is counted from, and what the barrier falls back to for a secret whose store
+> doesn't date its writes, so an upkeep write would reset the rotation's clock
+> every turn and nothing would ever come due. It doesn't need the help: it was
+> given a full `lifetime` at its own preparation and stops being active within
+> a runway of that. The exception is a hand-created active slot given too little
+> life to reach the first flip, which is what `rotation.slot_running_out` is for.
 >
 > If there is no marker, the rotator logs `rotation.ledger_unstarted`. On a
 > current build that clears within the hour. If it persists, the broker is an
@@ -280,8 +288,8 @@ One line per turn, as JSON.
 | `rotation.ledger_unstarted` | The broker has never recorded a mint, so an empty ledger says nothing. Either it has served no request yet, or it's a build that keeps no ledger. |
 | `rotation.ledger_stopped` | The records started and then stopped: `ledger:alive` has lapsed, so either a broker that keeps no ledger is running, or the one that does has missed several hourly crons. Nothing is rolled until it comes back, though slots are still kept from expiring. Worth an alert — this one does not clear itself. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
-| `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation, so the turn is extending it rather than leaving it to expire. **This is the one that matters.** |
-| `rotation.slot_extended` | A slot that was running out had its expiry pushed back to a full `lifetime`. Paired with the line above. |
+| `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. The standby is extended; the active slot is only warned about, because writing it would reset the rotation's clock. **This is the one that matters.** |
+| `rotation.slot_extended` | The standby was running out and had its expiry pushed back to a full `lifetime`. Paired with the line above. |
 | `rotation.slot_not_extended` | That extension failed, or the slot can't take one. The next turn retries; if this persists the pair has to be rebuilt by hand. |
 | `rotation.failed` | The turn stopped, and it may have changed something first. See below. |
 

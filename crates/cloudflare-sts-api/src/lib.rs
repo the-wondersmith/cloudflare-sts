@@ -110,7 +110,23 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             let config = Arc::new(config);
             if let Some(ledger) = config.ledger() {
                 let now = worker::Date::now().as_millis() / 1000;
-                // The heartbeat first. It is the one write here whose absence
+                // Before the heartbeat is rewritten, because what it looks at
+                // is whether the *last* run left one. A lapsed heartbeat over
+                // a real epoch means this broker is picking the ledger back up
+                // after a gap, and the warm-up has to start again — otherwise
+                // the first turn after a recovery rolls against records that
+                // were not being kept.
+                match service::ledger::resume(ledger.kv(), now).await {
+                    Ok(true) => tracing::warn!(
+                        event = "ledger.recording_resumed",
+                        message = "the ledger was not being kept for at least one heartbeat's \
+                                   lifetime; the epoch has been moved to now and rotation will \
+                                   wait out a fresh warm-up",
+                    ),
+                    Ok(false) => {}
+                    Err(why) => tracing::warn!(event = "ledger.resume_failed", message = %why),
+                }
+                // Then the heartbeat. It is the one write here whose absence
                 // stops a rotation, so it must not sit behind anything that
                 // can fail for reasons of its own.
                 if let Err(why) = service::ledger::beat(ledger.kv(), ledger.beat(), now).await {

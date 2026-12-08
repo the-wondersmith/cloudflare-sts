@@ -158,9 +158,21 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
     // turns where that is true are exactly the ones that return early below —
     // a frozen pair or a slot that never drains will sit here for days
     // otherwise, silently, until a token expires and the rotation is over.
-    for slot in [&active, &standby] {
-        keep_alive(&api, slot, now, rotation).await;
-    }
+    //
+    // The standby only. Writing the active slot would move its `modified_on`,
+    // and that timestamp is the rotation's clock: `due_in` below counts
+    // `every` from it, and the barrier falls back to it for a secret whose
+    // store doesn't date its writes. An upkeep write would reset both on every
+    // turn, so the rotation would never come due and the thing meant to stop a
+    // slot expiring would stop the rotation instead.
+    //
+    // Nothing is lost by leaving the active one. It was given a full
+    // `lifetime` at its own preparation, and it ceases to be active within a
+    // `runway` of that — which `lifetime` is required to exceed. The one slot
+    // this cannot cover is a hand-created active slot given too little life to
+    // reach the first flip, and that is what the warning is for.
+    warn_if_running_out(&active, now, rotation);
+    keep_alive(&api, &standby, now, rotation).await;
 
     if let Some(why) = divergent(&active, &standby)? {
         // Not an error: an operator part-way through changing what the broker
@@ -460,8 +472,7 @@ fn divergent(active: &Slot, standby: &Slot) -> Result<Option<String>, String> {
     )))
 }
 
-/// Keeps a slot from expiring while the turn is unable to roll it, and says so
-/// either way.
+/// Keeps the standby from expiring while the turn is unable to roll it.
 ///
 /// # Why a turn that can't roll must still extend
 ///
@@ -470,16 +481,15 @@ fn divergent(active: &Slot, standby: &Slot) -> Result<Option<String>, String> {
 /// it, and the pair has to be rebuilt by hand. Every state that stops a turn
 /// early — the ledger warming up, a slot that won't drain, a frozen pair, a
 /// broker that stopped keeping records — leaves both slots untouched, so a
-/// long enough stall used to run them down to exactly that.
+/// long enough stall used to run the standby down to exactly that.
 ///
 /// The cold start is the case that made this unavoidable rather than merely
 /// prudent. [`Rotation::runway`] budgets the two flips between one preparation
 /// of a slot and the next, but the first flip of a deployment's life also
 /// waits out the ledger's warm-up, and that wait is in no budget. At
 /// `every = 24h` the gap to the second flip runs about an hour past the
-/// smallest `lifetime` the module will accept, so a pair created with exactly
-/// that much life expired before it was ever prepared — and nothing could undo
-/// it.
+/// smallest `lifetime` the module will accept, so the slot prepared second
+/// expired before it was ever prepared — and nothing could undo it.
 ///
 /// # Why extending here is safe when rolling isn't
 ///
@@ -490,38 +500,23 @@ fn divergent(active: &Slot, standby: &Slot) -> Result<Option<String>, String> {
 /// grants are written back exactly as they were just read. So none of the
 /// conditions that forbid a roll have anything to say about it.
 ///
+/// # Why only the standby
+///
+/// The active slot's `modified_on` is the rotation's clock — see the caller.
+/// Writing it for upkeep would reset that clock every turn and the rotation
+/// would never come due. The standby's own timestamp is read by nothing.
+///
 /// The slot is re-read immediately beforehand because [`Api::extend`] states
 /// the whole token. Passing the reading from the top of the turn would write
 /// back whatever an operator changed while the turn was running.
 ///
 /// A failure is warned about, not returned. The turn has other things it may
-/// still do, the next one tries again, and the warning above has already said
-/// the slot is running out.
+/// still do, the next one tries again, and [`warn_if_running_out`] has already
+/// said the slot is running out.
 async fn keep_alive(api: &Api, slot: &Slot, now: DateTime<Utc>, rotation: &Rotation) {
-    let Some(expires) = slot.expires_on else {
-        // A slot with no expiry at all outlives everything, which is not what
-        // this design asks for but is not an outage either. Worth saying once
-        // a turn; the next preparation gives it one.
-        warn!(
-            event = "rotation.slot_never_expires",
-            slot = %slot.id,
-            message = "this slot has no expiry; the next preparation will give it one",
-        );
-        return;
-    };
-    let left = expires - now;
-    if left > TimeDelta::milliseconds(rotation.runway() as i64) {
+    if !warn_if_running_out(slot, now, rotation) {
         return;
     }
-    warn!(
-        event = "rotation.slot_running_out",
-        slot = %slot.id,
-        expires_on = %expires,
-        hours_left = left.num_hours(),
-        message = "this slot is not being rotated; extending it so it cannot expire before a \
-                   turn is able to prepare it",
-    );
-
     let fresh = match api.slot(&slot.id).await {
         Ok(fresh) => fresh,
         Err(why) => {
@@ -547,6 +542,38 @@ async fn keep_alive(api: &Api, slot: &Slot, now: DateTime<Utc>, rotation: &Rotat
         Ok(()) => info!(event = "rotation.slot_extended", slot = %slot.id, expires_on = %until),
         Err(why) => warn!(event = "rotation.slot_not_extended", slot = %slot.id, message = %why),
     }
+}
+
+/// Warns when a slot no longer has enough life to reach its next preparation,
+/// and says whether it is in that state.
+///
+/// Called for both slots — this is the only thing said about the active one,
+/// which is deliberately never written for upkeep.
+fn warn_if_running_out(slot: &Slot, now: DateTime<Utc>, rotation: &Rotation) -> bool {
+    let Some(expires) = slot.expires_on else {
+        // A slot with no expiry at all outlives everything, which is not what
+        // this design asks for but is not an outage either. Worth saying once
+        // a turn; the next preparation gives it one.
+        warn!(
+            event = "rotation.slot_never_expires",
+            slot = %slot.id,
+            message = "this slot has no expiry; the next preparation will give it one",
+        );
+        return false;
+    };
+    let left = expires - now;
+    if left > TimeDelta::milliseconds(rotation.runway() as i64) {
+        return false;
+    }
+    warn!(
+        event = "rotation.slot_running_out",
+        slot = %slot.id,
+        expires_on = %expires,
+        hours_left = left.num_hours(),
+        message = "this slot no longer has enough life to be sure of reaching its next \
+                   preparation; an expired token cannot be revived",
+    );
+    true
 }
 
 /// Now, as the tokens API counts it.

@@ -1452,6 +1452,66 @@ async fn refreshes_the_heartbeat_on_every_cron_run() {
     );
 }
 
+/// Detecting that recording stopped is only half of it. Coming back is the
+/// half that can revoke live credentials: the epoch still names a moment long
+/// past, so the first turn after a current broker returns would read the
+/// records as complete — while credentials minted during the gap, by a broker
+/// that recorded none of them, can still be live for up to a day.
+///
+/// So a cron run that finds no heartbeat over a real epoch moves the epoch to
+/// now, and the warm-up starts again from the moment recording demonstrably
+/// resumed.
+#[tokio::test]
+async fn restarts_the_warm_up_when_recording_resumes_after_a_gap() {
+    let _t = start().await;
+
+    // A broker that has been recording since well before the warm-up would
+    // have cleared: left alone, the next turn rolls against these records.
+    let settled = now() - 3 * 24 * 60 * 60;
+    kv_put("ledger:epoch", &settled.to_string());
+
+    // The gap: a broker that keeps no ledger ran for long enough that the
+    // heartbeat lapsed. Deleted rather than waited out — a KV TTL is minutes
+    // at the shortest.
+    kv_delete("ledger:alive");
+
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+
+    let after: u64 = kv_text("ledger:epoch")
+        .expect("an epoch")
+        .trim()
+        .parse()
+        .expect("a unix second");
+    assert!(
+        after > settled as u64,
+        "the epoch should have been moved to the moment recording resumed, not left at {settled}"
+    );
+    assert!(
+        after.abs_diff(now() as u64) < 300,
+        "the new epoch {after} should be about now, so the warm-up starts over"
+    );
+    assert!(
+        kv_text("ledger:alive").is_some(),
+        "the heartbeat should be writing again"
+    );
+
+    // And the run after that leaves it alone: the heartbeat is there, so there
+    // is no gap to recover from, and an epoch that kept moving would hold the
+    // rotation in a warm-up it never leaves.
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(
+        kv_text("ledger:epoch")
+            .expect("an epoch")
+            .trim()
+            .parse::<u64>()
+            .expect("a unix second"),
+        after,
+        "an uninterrupted run must not move the epoch"
+    );
+}
+
 mod several_scopes {
     use super::*;
 
