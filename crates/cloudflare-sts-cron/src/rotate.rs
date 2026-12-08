@@ -159,7 +159,7 @@ pub async fn turn(config: &Config) -> Result<Outcome, String> {
     // a frozen pair or a slot that never drains will sit here for days
     // otherwise, silently, until a token expires and the rotation is over.
     for slot in [&active, &standby] {
-        warn_if_running_out(slot, now, rotation);
+        keep_alive(&api, slot, now, rotation).await;
     }
 
     if let Some(why) = divergent(&active, &standby)? {
@@ -460,20 +460,44 @@ fn divergent(active: &Slot, standby: &Slot) -> Result<Option<String>, String> {
     )))
 }
 
-/// Warns when a slot no longer has enough life left to be sure of reaching
-/// its next preparation.
+/// Keeps a slot from expiring while the turn is unable to roll it, and says so
+/// either way.
 ///
-/// This is the one failure in the design that cannot be repaired by the
-/// rotator or by anything else: once a token expires, `PUT` answers "Token not
-/// found" while `GET` still describes it, and the pair has to be rebuilt by
-/// hand. It is also slow and quiet — a rotation that stops running takes days
-/// to turn into an outage — so the only thing that makes it survivable is
-/// saying so long before it happens.
+/// # Why a turn that can't roll must still extend
 ///
-/// A slot that has stopped being rotated crosses this line a whole
-/// [`Rotation::runway`] before it expires, which at the settings this is meant
-/// for is days of notice.
-fn warn_if_running_out(slot: &Slot, now: DateTime<Utc>, rotation: &Rotation) {
+/// Expiry is the one failure in this design that nothing can repair: once a
+/// token expires, `PUT` answers "Token not found" while `GET` still describes
+/// it, and the pair has to be rebuilt by hand. Every state that stops a turn
+/// early — the ledger warming up, a slot that won't drain, a frozen pair, a
+/// broker that stopped keeping records — leaves both slots untouched, so a
+/// long enough stall used to run them down to exactly that.
+///
+/// The cold start is the case that made this unavoidable rather than merely
+/// prudent. [`Rotation::runway`] budgets the two flips between one preparation
+/// of a slot and the next, but the first flip of a deployment's life also
+/// waits out the ledger's warm-up, and that wait is in no budget. At
+/// `every = 24h` the gap to the second flip runs about an hour past the
+/// smallest `lifetime` the module will accept, so a pair created with exactly
+/// that much life expired before it was ever prepared — and nothing could undo
+/// it.
+///
+/// # Why extending here is safe when rolling isn't
+///
+/// They are different acts. Rolling replaces a slot's secret, which kills
+/// every R2 credential fathered by the old one — which is why it waits for
+/// drains, epochs and heartbeats. Extending moves `expires_on` and nothing
+/// else: no credential dies, the broker's active token is untouched, and the
+/// grants are written back exactly as they were just read. So none of the
+/// conditions that forbid a roll have anything to say about it.
+///
+/// The slot is re-read immediately beforehand because [`Api::extend`] states
+/// the whole token. Passing the reading from the top of the turn would write
+/// back whatever an operator changed while the turn was running.
+///
+/// A failure is warned about, not returned. The turn has other things it may
+/// still do, the next one tries again, and the warning above has already said
+/// the slot is running out.
+async fn keep_alive(api: &Api, slot: &Slot, now: DateTime<Utc>, rotation: &Rotation) {
     let Some(expires) = slot.expires_on else {
         // A slot with no expiry at all outlives everything, which is not what
         // this design asks for but is not an outage either. Worth saying once
@@ -494,9 +518,35 @@ fn warn_if_running_out(slot: &Slot, now: DateTime<Utc>, rotation: &Rotation) {
         slot = %slot.id,
         expires_on = %expires,
         hours_left = left.num_hours(),
-        message = "this slot is not being rotated and will expire; an expired token cannot be \
-                   revived and both slots would have to be replaced by hand",
+        message = "this slot is not being rotated; extending it so it cannot expire before a \
+                   turn is able to prepare it",
     );
+
+    let fresh = match api.slot(&slot.id).await {
+        Ok(fresh) => fresh,
+        Err(why) => {
+            warn!(event = "rotation.slot_not_extended", slot = %slot.id, message = %why);
+            return;
+        }
+    };
+    // A slot that has been disabled or has already expired is not one to write
+    // to: the first is an operator holding it deliberately, and the second
+    // cannot be written at all.
+    if !fresh.is_usable() {
+        warn!(
+            event = "rotation.slot_not_extended",
+            slot = %slot.id,
+            status = ?fresh.status,
+            message = "this slot can't be extended in the state it is in, and has to be replaced \
+                       by hand",
+        );
+        return;
+    }
+    let until = now + TimeDelta::milliseconds(rotation.lifetime as i64);
+    match api.extend(&fresh, until).await {
+        Ok(()) => info!(event = "rotation.slot_extended", slot = %slot.id, expires_on = %until),
+        Err(why) => warn!(event = "rotation.slot_not_extended", slot = %slot.id, message = %why),
+    }
 }
 
 /// Now, as the tokens API counts it.

@@ -99,7 +99,7 @@ Then set `token_rotation` in the Terraform module; see
 > drained slot.
 >
 > So the broker writes one more key, `ledger:epoch`, and never moves it. The
-> rotator refuses to roll **or extend** anything until that marker is 24 hours
+> rotator refuses to **roll** anything until that marker is 24 hours
 > and five minutes old: the broker's own ceiling on `max_ttl`, which bounds how long an
 > unrecorded credential can still be alive, plus room for a request that was
 > still running on the previous version when the marker was written. Until
@@ -107,9 +107,13 @@ Then set `token_rotation` in the Terraform module; see
 >
 > The marker is written both when a mint is recorded and on the broker's
 > hourly cron, so a deployment that serves no requests at all still gets one.
-> That matters more than it sounds: the rotator will not *extend* a slot
-> either while it is waiting, so a broker that never wrote a marker would have
-> both slots run down to their expiry.
+>
+> Waiting costs the slots nothing. A turn that cannot roll still extends either
+> slot that comes within a rotation's runway of expiring — extending moves
+> `expires_on` and kills no credential, so none of the reasons a roll is held
+> back apply to it. Without that, a deployment's first flip could arrive after
+> the pair had already expired, since the warm-up sits in front of it and no
+> lifetime budget accounts for it.
 >
 > If there is no marker, the rotator logs `rotation.ledger_unstarted`. On a
 > current build that clears within the hour. If it persists, the broker is an
@@ -120,7 +124,7 @@ Then set `token_rotation` in the Terraform module; see
 > it. So the broker refreshes a second key, `ledger:alive`, on every hourly
 > cron, with a lifetime of three periods. A broker that keeps no ledger stops
 > refreshing it and it lapses on its own within about three hours, whereupon
-> the rotator declines to roll or extend and logs `rotation.ledger_stopped`.
+> the rotator declines to roll and logs `rotation.ledger_stopped`.
 >
 > That is what catches a broker rolled back by `wrangler deploy` or the
 > dashboard, which Terraform cannot see. It also means a broker that is simply
@@ -274,15 +278,21 @@ One line per turn, as JSON.
 | `rotation.handover_undated` | The store didn't say when the secret was last written, so the barrier is measured from the slot token instead, which runs early. |
 | `rotation.ledger_warming` | The ledger doesn't yet reach back past the longest credential an unrecorded mint could have made. Nothing is rolled. Normal for a day after an upgrade, and it says when it clears. |
 | `rotation.ledger_unstarted` | The broker has never recorded a mint, so an empty ledger says nothing. Either it has served no request yet, or it's a build that keeps no ledger. |
-| `rotation.ledger_stopped` | The records started and then stopped: `ledger:alive` has lapsed, so either a broker that keeps no ledger is running, or the one that does has missed several hourly crons. Nothing is rolled **or extended** until it comes back. Worth an alert — this one does not clear itself. |
+| `rotation.ledger_stopped` | The records started and then stopped: `ledger:alive` has lapsed, so either a broker that keeps no ledger is running, or the one that does has missed several hourly crons. Nothing is rolled until it comes back, though slots are still kept from expiring. Worth an alert — this one does not clear itself. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
-| `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
+| `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation, so the turn is extending it rather than leaving it to expire. **This is the one that matters.** |
+| `rotation.slot_extended` | A slot that was running out had its expiry pushed back to a full `lifetime`. Paired with the line above. |
+| `rotation.slot_not_extended` | That extension failed, or the slot can't take one. The next turn retries; if this persists the pair has to be rebuilt by hand. |
 | `rotation.failed` | The turn stopped, and it may have changed something first. See below. |
 
 `rotation.slot_running_out` fires on every turn including frozen and draining
-ones — those are exactly the turns where a slot quietly runs down — and it
+ones — those are exactly the turns where a slot would quietly run down — and it
 fires a whole rotation-runway before the token actually expires, so at normal
-settings that's days of notice.
+settings that's days of notice. Those same turns now extend the slot rather
+than only warning about it, so the warning is a report of repair work rather
+than a countdown. What still needs looking at is *why* the turns are not
+rolling; `rotation.slot_not_extended` is the one that means the repair itself
+isn't working.
 
 ### What `rotation.failed` does and doesn't promise
 

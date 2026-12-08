@@ -111,23 +111,27 @@ be found or backfilled.
 timestamp and never moves it — on each recorded mint, and on its hourly cron,
 so even a deployment serving no requests gets one.
 
-The rotator then refuses to roll **or extend** any slot until that timestamp is
-24 hours and five minutes old: the broker's own ceiling on `max_ttl`, and so
-the longest an unrecorded credential can still be alive, plus room for a
-request that was still running on the previous version.
+The rotator then refuses to **roll** any slot until that timestamp is 24 hours
+and five minutes old: the broker's own ceiling on `max_ttl`, and so the longest
+an unrecorded credential can still be alive, plus room for a request that was
+still running on the previous version.
 
 Counted from your `apply`, the wait is that plus however long the broker takes
 to mark the key — the next exchange it serves, or its next hourly cron,
 whichever comes first. So budget about 25 hours, not 24. The first rotation
 just waits, logging `rotation.ledger_warming` until it clears.
 
-**Give the two slot tokens you create by hand an expiry well past that.** The
-rotator declines to *extend* during the warm-up as well as to roll, so nothing
-is pushing their expiry out yet, and a pair created with a day on the clock can
-run out before the first rotation ever happens — which nothing can undo. Use at
-least the `lifetime` you configure; the rotator manages their expiry from the
-first flip onward. It warns with `rotation.slot_running_out` long before it
-matters.
+**The two slot tokens you create by hand won't expire while it waits.** A turn
+that cannot roll still *extends* either slot that comes within a rotation's
+runway of expiring, logging `rotation.slot_extended` — extending moves
+`expires_on` and kills nothing, so none of the reasons a roll is held back
+apply to it. That matters because the warm-up sits in front of a deployment's
+very first flip and no lifetime budget accounts for it: at `every = 24h` a pair
+created with exactly the minimum `lifetime` would otherwise expire about an
+hour before it was ever prepared, and an expired token cannot be revived. Give
+them whatever expiry is convenient; the rotator takes their upkeep from the
+first turn, not the first flip, and warns with `rotation.slot_running_out`
+whenever it has to step in.
 
 > [!IMPORTANT]
 > **Rolling the broker back through Terraform is refused, not survived.** The
@@ -142,13 +146,14 @@ matters.
 > notices is the broker's hourly cron: a current broker refreshes a
 > `ledger:alive` key that lives for three periods, and a broker that keeps no
 > ledger doesn't, so the key lapses within about three hours. The rotator then
-> declines to roll **or extend** and logs `rotation.ledger_stopped` every turn
+> declines to roll and logs `rotation.ledger_stopped` every turn
 > until a broker that keeps records is back. Nothing to remember and nothing to
 > delete by hand.
 >
 > That is also why rotation stalls if the broker is simply *down* for several
 > hours. It is the same signal and the same safe direction — but it is a stall,
-> so `rotation.ledger_stopped` is worth an alert.
+> so `rotation.ledger_stopped` is worth an alert. The slots don't run down
+> while it lasts: a stalled turn still extends them.
 >
 > **Turning rotation off and on again needs none of this either.** The module
 > owns `ledger:epoch`, so disabling rotation destroys the key and re-enabling

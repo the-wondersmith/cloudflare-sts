@@ -96,10 +96,13 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<HttpResponse
 /// Also where the mint ledger's epoch gets established on a broker nobody is
 /// calling — on a deployment that has opted into rotation, and nowhere else.
 /// Marking it on the exchange path alone would leave a deployment that serves
-/// no requests without one — and the rotator refuses to roll *or extend* a
-/// slot until the epoch is old enough, so its slots would run down to their
-/// expiry while both Workers sat there healthy. A cron fires whether or not
-/// anyone is asking for credentials, which is exactly the property needed.
+/// no requests without one, and the rotator will not roll a slot until the
+/// epoch is old enough — so nothing would ever rotate while both Workers sat
+/// there healthy. A cron fires whether or not anyone is asking for
+/// credentials, which is exactly the property needed.
+///
+/// The same run refreshes the heartbeat, and that one has no other writer at
+/// all: it is what says the records are *still* being kept.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let deleted = match Config::load(&env).await {

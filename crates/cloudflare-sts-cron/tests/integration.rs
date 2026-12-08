@@ -1139,6 +1139,101 @@ async fn reports_warming_rather_than_stopped_during_the_first_day() {
     );
 }
 
+/// The cold start: a pair created with the smallest `lifetime` the module
+/// accepts, on a deployment whose ledger is still warming up.
+///
+/// `runway` budgets the two flips between one preparation of a slot and the
+/// next, but the first flip of a deployment's life waits out the warm-up as
+/// well, and that wait is in no budget. At `every = 24h` the gap to the second
+/// flip runs about an hour past the minimum lifetime — so the slot that is
+/// prepared second expired before it was ever prepared, and an expired token
+/// cannot be revived.
+///
+/// The turn cannot roll here, and must not: the ledger hasn't settled. What it
+/// must do instead is keep the pair alive, because extending moves `expires_on`
+/// and kills nothing.
+#[tokio::test]
+async fn extends_a_slot_running_out_while_the_ledger_is_still_warming() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        // Both slots close enough to expiry to be inside the runway.
+        world.expires_at(SLOT_A, now() + 2 * HOUR);
+        world.expires_at(SLOT_B, now() + 2 * HOUR);
+    }
+    // An epoch minutes old: no roll is possible for another day.
+    seed(&[], Some(now() - 5 * 60)).await;
+    turn().await;
+
+    let world = world();
+    // Not `writes_to`: the extension is itself a `PUT` to the slot. What the
+    // warm-up forbids is the *roll*, which is the value changing.
+    assert_eq!(
+        world.token(SLOT_B).value,
+        "slot-b-value",
+        "the warm-up must still forbid the roll"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "nothing should be published"
+    );
+    for slot in [SLOT_A, SLOT_B] {
+        let expires = world.token(slot).expires_on.expect("an expiry");
+        assert!(
+            (expires - (now() + LIFETIME)).abs() < 5 * MINUTE,
+            "slot {slot} should have been extended about a lifetime out, not left at {expires}"
+        );
+    }
+}
+
+/// And the same while the broker has stopped keeping the ledger, which is the
+/// stall with no clock on it: nothing clears it until someone puts a recording
+/// broker back. Letting the pair run down during it would turn a recoverable
+/// misconfiguration into a pair that has to be rebuilt by hand.
+#[tokio::test]
+async fn extends_a_slot_running_out_while_the_broker_has_stopped_recording() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+        world.expires_at(SLOT_B, now() + 2 * HOUR);
+    }
+    seed_full(&[], Some((now() - 25 * HOUR).to_string()), false).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "a stopped ledger must still forbid the roll"
+    );
+    let expires = world.token(SLOT_B).expires_on.expect("an expiry");
+    assert!(
+        (expires - (now() + LIFETIME)).abs() < 5 * MINUTE,
+        "slot B should have been extended rather than left to expire at {expires}"
+    );
+}
+
+/// A slot with life to spare is left alone. The extension exists to stop an
+/// expiry, not to rewrite both tokens on every turn — each one is a whole-object
+/// write against the Cloudflare API.
+#[tokio::test]
+async fn doesnt_touch_slots_that_arent_running_out() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed(&[], Some(now() - 5 * 60)).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("PUT", "tokens").is_empty(),
+        "no slot should be written while both have plenty of life left"
+    );
+}
+
 /// `sides()` stops the turn when either slot is unusable, and the re-read
 /// before the roll has to repeat that rule rather than be a way past it.
 ///

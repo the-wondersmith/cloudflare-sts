@@ -317,6 +317,19 @@ impl World {
         self.tokens.get(id).cloned().expect("the token is there")
     }
 
+    /// Moves a slot's expiry, for the scenarios about a pair running out.
+    ///
+    /// The cold start is the reason this exists: a hand-created pair given
+    /// exactly the documented minimum has less life than the first flip of a
+    /// deployment's life takes to arrive, because the ledger's warm-up sits in
+    /// front of it and no budget accounts for that.
+    pub fn expires_at(&mut self, id: &str, at: i64) {
+        self.tokens
+            .get_mut(id)
+            .expect("the token is there")
+            .expires_on = Some(at);
+    }
+
     pub fn calls(&self, method: &str, needle: &str) -> Vec<Recorded> {
         self.requests
             .iter()

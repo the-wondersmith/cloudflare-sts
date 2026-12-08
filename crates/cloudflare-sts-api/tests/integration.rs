@@ -205,10 +205,9 @@ mod token_exchange_for_jobs {
         );
     }
 
-    /// The rotator will not roll *or extend* a slot until this marker exists,
-    /// and a slot that is never extended expires — which nothing can undo. So
-    /// a deployment whose profiles mint no R2 credentials still has to write
-    /// it, or enabling rotation there destroys both slots within `lifetime`.
+    /// The rotator will not roll a slot until this marker exists, so a
+    /// deployment whose profiles mint no R2 credentials still has to write it
+    /// or nothing there ever rotates.
     ///
     /// This request issues a Cloudflare token and touches no bucket, which is
     /// exactly the path that used to leave the marker unwritten.

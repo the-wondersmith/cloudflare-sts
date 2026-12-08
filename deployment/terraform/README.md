@@ -672,10 +672,12 @@ applies either way.
 >
 > This is handled rather than left to you. The broker writes a `ledger:epoch`
 > key and never moves it — on each recorded mint, and on its hourly cron, so a
-> deployment serving no requests still gets one. The rotator refuses to roll
-> **or extend** anything until that key is 24 hours and five minutes old: the
+> deployment serving no requests still gets one. The rotator refuses to
+> **roll** anything until that key is 24 hours and five minutes old: the
 > broker's own ceiling on `max_ttl`, plus room for a request still running on
-> the previous version when the key was written.
+> the previous version when the key was written. Slots are still kept from
+> expiring while it waits — a turn that cannot roll extends either slot that
+> comes within a rotation's runway of its expiry.
 >
 > Counted from the apply that enabled rotation, add however long the broker
 > takes to replace the placeholder this module plants — its next exchange or
