@@ -517,6 +517,14 @@ rotation. Setting `token_rotation` adds the binding in the same apply that
 creates the rotator, so the two never disagree about whether a ledger is being
 kept.
 
+Alongside it the module binds `CLOUDFLARE_STS_API_LEDGER_HEARTBEAT`, the
+lifetime of the `ledger:alive` key the broker refreshes on each hourly cron to
+say it is still keeping records. The value is derived from the broker's own
+cron period rather than configured — three periods, so two runs can be missed
+before it lapses — because a lifetime that didn't follow the cadence refreshing
+it would either expire under a healthy broker or outlive a dead one. The broker
+refuses to start if this is missing while the namespace is bound.
+
 **Turning rotation off and on again is safe, and needs nothing from you.** The
 module owns the `ledger:epoch` key — the marker saying how far back the
 broker's records reach — so disabling rotation destroys it along with the

@@ -19,6 +19,38 @@
 locals {
   rotation = var.token_rotation != null
 
+  # The broker's own cron, and the period it implies.
+  #
+  # Offset to :17 so the broker's token cleanup isn't contending with the
+  # rotator's turn at :37. Not operator-configurable: nothing about the
+  # broker's housekeeping is a knob, and making it one would mean a second
+  # period to keep in step with the rotator's.
+  broker_cron           = "17 * * * *"
+  broker_cron_is_hourly = can(regex("^[0-9]+ \\* \\* \\* \\*$", local.broker_cron))
+  broker_period_seconds = 3600
+
+  # How long the broker's "still recording" key is written to live.
+  #
+  # The broker refreshes it once per cron run, so this has to span several runs
+  # or an ordinary missed beat — a deploy landing on the hour, a cron that
+  # didn't fire, Workers KV refusing one write — would read as a broker that
+  # had stopped keeping the ledger, and hold up a rotation for no reason.
+  #
+  # Derived from the period rather than written beside it, which is the same
+  # treatment `rotation_cron` gets and for the same reason: a duration and the
+  # cadence it is supposed to outlast are one fact, and writing them twice is
+  # what lets them disagree. The tolerance is the only number chosen here, and
+  # it is a count of missed runs rather than a time, so changing the cron
+  # carries it along.
+  #
+  # Two misses is a little over three hours. The upper bound that matters is
+  # the broker's own 24h ceiling on `max_ttl`: a heartbeat outliving that would
+  # let an unrecorded credential expire before the key announcing the broker
+  # was gone, which would defeat the point. Three hours is comfortably inside
+  # it, and comfortably outside an hourly cadence.
+  broker_beat_misses  = 2
+  broker_beat_seconds = local.broker_period_seconds * (local.broker_beat_misses + 1)
+
   # Durations in seconds, for the bounds the Worker also checks. No user
   # functions: the module has to plan under Terraform as well as OpenTofu.
   rotation_seconds = local.rotation ? {

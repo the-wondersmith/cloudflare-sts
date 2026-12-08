@@ -134,44 +134,33 @@ matters.
 > rotator and the mint ledger ship from one release tag, so a release old
 > enough to keep no ledger is also a release with no rotator in it. Point
 > `release_tag` at one with `token_rotation` set and the plan fails before
-> anything is deployed, naming the assets the release is missing. There is
-> nothing to remember and nothing to clean up, because the hazardous state is
-> never reached.
+> anything is deployed, naming the assets the release is missing.
 >
-> **Deploying the broker outside Terraform is the case that stays yours.** A
-> `wrangler deploy`, a dashboard upload, or a local `worker_dir` build of an
-> older broker all put a pre-ledger broker under a live rotator, and the module
-> cannot see any of them. That broker records nothing while `ledger:epoch` sits
-> where it is, so re-upgrading finds a key old enough to look settled and the
-> rotator rolls while credentials minted during the rollback are still live —
-> and rolling kills them. If you have done that, delete the key before
-> upgrading again:
+> **Deploying the broker outside Terraform is caught too, just later.** A
+> `wrangler deploy`, a dashboard upload or a local build can put a pre-ledger
+> broker under a live rotator, and the module cannot see any of them. What
+> notices is the broker's hourly cron: a current broker refreshes a
+> `ledger:alive` key that lives for three periods, and a broker that keeps no
+> ledger doesn't, so the key lapses within about three hours. The rotator then
+> declines to roll **or extend** and logs `rotation.ledger_stopped` every turn
+> until a broker that keeps records is back. Nothing to remember and nothing to
+> delete by hand.
 >
-> ```sh
-> npx wrangler kv key delete --remote --namespace-id <the ledger namespace> ledger:epoch
-> ```
+> That is also why rotation stalls if the broker is simply *down* for several
+> hours. It is the same signal and the same safe direction — but it is a stall,
+> so `rotation.ledger_stopped` is worth an alert.
 >
-> `--remote` is not optional. Wrangler v4 made `--local` the default for every
-> `kv key` command, so without it this deletes a key in local storage, reports
-> success, and leaves production exactly as it was — which here means the
-> rotator still believes records it never kept. Deleting it restarts the
-> 24-hour wait, which is what the rollback actually cost.
->
-> The rotator cannot do this for you. It sees only what is in KV, and a broker
-> that writes nothing leaves nothing to tell apart from a broker nobody is
-> calling. Only whoever deployed outside Terraform knows it happened.
->
-> **Turning rotation off and on again needs none of this.** That case is the
-> same hazard — the broker stops recording the moment it loses the ledger
-> binding — but the module owns `ledger:epoch`, so disabling rotation destroys
-> the key and re-enabling starts the warm-up over. Nothing to remember, and no
-> guesswork about how long the gap was.
+> **Turning rotation off and on again needs none of this either.** The module
+> owns `ledger:epoch`, so disabling rotation destroys the key and re-enabling
+> starts the warm-up over.
 
 Once you have opted in, the broker writes one KV key per R2 mint, and **a
 failed write fails the request**. On the Workers Free plan that spends from the
 1,000-writes-a-day allowance, capping the broker at 1,000 R2 credentials a day.
-On a paid plan the cost is noise. This is the price of rotation, and it is
-charged only to deployments that asked for it.
+It also writes one `ledger:alive` key an hour from its cron — 24 a day, which
+is noise against that allowance but is counted here for completeness. On a paid
+plan the whole thing is noise. This is the price of rotation, and it is charged
+only to deployments that asked for it.
 
 ## Development
 

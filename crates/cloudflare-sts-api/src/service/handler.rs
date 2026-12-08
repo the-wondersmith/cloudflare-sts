@@ -234,7 +234,7 @@ impl TokenServiceHandler {
         // a condition that is already fail-safe would trade an outage for
         // nothing.
         if let Some(ledger) = self.config.ledger()
-            && let Err(why) = ledger::mark_epoch(ledger, now).await
+            && let Err(why) = ledger::mark_epoch(ledger.kv(), now).await
         {
             warn!(event = "ledger.epoch_unwritten", message = %why);
         }
@@ -321,7 +321,7 @@ impl TokenServiceHandler {
                 let mint = ledger::mint_id();
                 if let Some(ledger) = self.config.ledger() {
                     ledger::record(
-                        ledger,
+                        ledger.kv(),
                         &parent_access_key_id,
                         ttl / 1000,
                         &mint,

@@ -92,6 +92,32 @@ const FLOOR: u64 = 61;
 /// prefix so a drain listing never sees it.
 const EPOCH: &str = "ledger:epoch";
 
+/// The key saying the broker is *still* keeping the ledger, as of recently.
+///
+/// [`EPOCH`] says when the records began; this says they haven't stopped. The
+/// two answer different questions and both are needed, because an epoch alone
+/// cannot survive the broker being replaced by one that records nothing.
+///
+/// Written fresh on every cron run with a TTL of a few periods, so it is the
+/// *absence* of a refresh that carries the meaning. A broker that is current
+/// keeps rewriting it; a broker rolled back to a build with no ledger, or one
+/// that lost the binding outside Terraform, writes nothing and the key lapses
+/// on its own. That is a distinction nothing else in KV can draw: a `child:`
+/// listing is empty both for a broker nobody is calling and for a broker that
+/// records nothing, which is exactly the pair this tells apart — and it tells
+/// them apart because the cron fires on an idle deployment too.
+///
+/// Presence is the whole of the signal; the value is a timestamp only so that
+/// an operator reading the key by hand can see how fresh it is. Keeping the
+/// threshold in the TTL rather than in a comparison is what stops the two
+/// Workers needing to agree on a duration: the broker is the only side that
+/// has to know its own cadence, and the rotator just asks whether the key is
+/// there.
+///
+/// Outside the `child:` prefix, like [`EPOCH`], so a drain listing never sees
+/// it.
+const ALIVE: &str = "ledger:alive";
+
 /// Records that the ledger was being kept as of `now`, if nothing has yet.
 ///
 /// # Why this exists
@@ -173,6 +199,32 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
             _ => Err(format!("the ledger epoch can't be written: {why}")),
         },
     }
+}
+
+/// Says the ledger is still being kept, as of `now`, for `ttl` seconds.
+///
+/// Called once per cron run, before anything that can fail for its own
+/// reasons. The order matters: this is the only thing in the scheduled handler
+/// whose *not* happening stops a rotation, so it must not be downstream of a
+/// cleanup that might throw.
+///
+/// Rewritten every time rather than written once, which is the opposite of
+/// [`mark_epoch`] and the whole point of it. A key that is only ever created
+/// says nothing about whether the broker that created it is still the one
+/// running.
+///
+/// # Errors
+///
+/// That Workers KV refused the write. The caller logs it and carries on: one
+/// missed beat is covered by the TTL spanning several periods, and a run of
+/// them should stop rotation, which is what letting the key lapse does.
+pub async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
+    kv.put(ALIVE, now.to_string())
+        .map_err(|why| format!("the ledger heartbeat can't be written: {why}"))?
+        .expiration_ttl(ttl)
+        .execute()
+        .await
+        .map_err(|why| format!("the ledger heartbeat can't be written: {why}"))
 }
 
 /// An opaque ID that makes one mint's key distinct from another's in the same
@@ -276,6 +328,21 @@ mod tests {
     fn keeps_the_epoch_where_a_drain_listing_wont_trip_over_it() {
         assert_eq!(EPOCH, "ledger:epoch");
         assert!(!EPOCH.starts_with(&format!("{KIND}:")));
+    }
+
+    /// The heartbeat is read by the rotator by name, so it is the same kind of
+    /// contract the epoch is, and has to stay clear of the drain prefix for
+    /// the same reason.
+    ///
+    /// It must also be distinct from the epoch: the two mean opposite things
+    /// about rewriting — the epoch is written once and would stop rotation
+    /// forever if it moved, the heartbeat is rewritten every period and would
+    /// mean nothing if it didn't.
+    #[test]
+    fn keeps_the_heartbeat_apart_from_the_epoch_and_the_drain_prefix() {
+        assert_eq!(ALIVE, "ledger:alive");
+        assert_ne!(ALIVE, EPOCH);
+        assert!(!ALIVE.starts_with(&format!("{KIND}:")));
     }
 
     /// Padding is the whole reason the reader can stop at the first live key.

@@ -107,7 +107,13 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             let config = Arc::new(config);
             if let Some(ledger) = config.ledger() {
                 let now = worker::Date::now().as_millis() / 1000;
-                if let Err(why) = service::ledger::mark_epoch(ledger, now).await {
+                // The heartbeat first. It is the one write here whose absence
+                // stops a rotation, so it must not sit behind anything that
+                // can fail for reasons of its own.
+                if let Err(why) = service::ledger::beat(ledger.kv(), ledger.beat(), now).await {
+                    tracing::warn!(event = "ledger.heartbeat_unwritten", message = %why);
+                }
+                if let Err(why) = service::ledger::mark_epoch(ledger.kv(), now).await {
                     tracing::warn!(event = "ledger.epoch_unwritten", message = %why);
                 }
             }

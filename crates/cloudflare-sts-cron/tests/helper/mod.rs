@@ -408,9 +408,19 @@ pub async fn seed(keys: &[String], epoch: Option<i64>) {
 /// `unmarked` placeholder the Terraform module creates the key with, and
 /// anything else the rotator has to refuse to measure from.
 pub async fn seed_raw(keys: &[String], epoch: Option<String>) {
+    seed_full(keys, epoch, true).await;
+}
+
+/// The same again, saying whether the broker is still checking in.
+///
+/// `false` is a broker that kept a ledger and stopped: rolled back outside
+/// Terraform, or its binding taken away by hand. Everything else defaults to
+/// `true`, because a broker that is up and current is what every other
+/// scenario means by a ledger.
+pub async fn seed_full(keys: &[String], epoch: Option<String>, alive: bool) {
     let response = reqwest::Client::new()
         .post(ROTATOR)
-        .json(&serde_json::json!({ "keys": keys, "epoch": epoch }))
+        .json(&serde_json::json!({ "keys": keys, "epoch": epoch, "alive": alive }))
         .send()
         .await
         .expect("the rotator answers");

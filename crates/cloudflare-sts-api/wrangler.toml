@@ -25,6 +25,12 @@ crons = ["17 * * * *"] # hourly cleanup of expired cloudflare-sts:* tokens
 CLOUDFLARE_STS_API_ACCOUNT_ID = "0123456789abcdef0123456789abcdef"
 CLOUDFLARE_STS_API_CLOUDFLARE_URL = "http://127.0.0.1:8791/cloudflare/client/v4"
 
+# How long the "still recording" key lives. Three of the cron periods above,
+# as the Terraform module derives it. Required whenever the ledger namespace
+# is bound: the broker refuses to start without it rather than keep a ledger
+# nothing can confirm is still being kept.
+CLOUDFLARE_STS_API_LEDGER_HEARTBEAT = "10800"
+
 # The policy: tests/config.toml and tests/policy.cedar, which tests/run.sh puts
 # in the local KV namespace as the keys `config` and `policy`. `mismatched`'s discovery document names another issuer, and so
 # does `pinned`'s, whose keys are at its jwks_uri. `typed` takes only access

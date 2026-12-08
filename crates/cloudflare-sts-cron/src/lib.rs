@@ -118,6 +118,20 @@ struct Seed {
     /// so that disabling rotation can destroy the key — and prove the rotator
     /// reads it as "no moment to measure from" rather than as an epoch.
     epoch: Option<String>,
+    /// Whether the broker's "still recording" key is there.
+    ///
+    /// Defaults to present, because that is what a healthy deployment looks
+    /// like and almost every scenario wants it; a test of a broker that has
+    /// stopped keeping the ledger sends `false`. A bool rather than a value
+    /// because the rotator only ever asks whether the key exists — the
+    /// threshold is the key's own TTL, which lives on the broker.
+    #[serde(default = "present")]
+    alive: bool,
+}
+
+#[cfg(feature = "stand-ins")]
+const fn present() -> bool {
+    true
 }
 
 #[cfg(feature = "stand-ins")]
@@ -150,6 +164,21 @@ async fn seed_ledger(env: &Env, seed: &Seed) -> std::result::Result<(), String> 
             .execute()
             .await
             .map_err(|why| format!("the epoch can't be written: {why}"))?;
+    }
+
+    // Likewise the heartbeat, which the broker refreshes every cron run. No
+    // TTL is set here: the scenario decides whether the key is there, and
+    // letting it expire mid-test would make the result depend on how long the
+    // suite took to get to its assertion.
+    kv.delete("ledger:alive")
+        .await
+        .map_err(|why| format!("the heartbeat can't be cleared: {why}"))?;
+    if seed.alive {
+        kv.put("ledger:alive", "1")
+            .map_err(|why| format!("the heartbeat can't be written: {why}"))?
+            .execute()
+            .await
+            .map_err(|why| format!("the heartbeat can't be written: {why}"))?;
     }
 
     let mut cursor: Option<String> = None;

@@ -115,6 +115,23 @@ Then set `token_rotation` in the Terraform module; see
 > current build that clears within the hour. If it persists, the broker is an
 > older build that keeps no ledger — which is worth knowing.
 >
+> `ledger:epoch` says when the records *began*, and because it is never moved
+> it cannot say they are still being kept: it outlives the broker that wrote
+> it. So the broker refreshes a second key, `ledger:alive`, on every hourly
+> cron, with a lifetime of three periods. A broker that keeps no ledger stops
+> refreshing it and it lapses on its own within about three hours, whereupon
+> the rotator declines to roll or extend and logs `rotation.ledger_stopped`.
+>
+> That is what catches a broker rolled back by `wrangler deploy` or the
+> dashboard, which Terraform cannot see. It also means a broker that is simply
+> *down* for a few hours stops rotation — the same signal, the same safe
+> direction, but a stall, so `rotation.ledger_stopped` deserves an alert.
+>
+> The threshold lives entirely in the key's TTL, on the broker's side. The
+> rotator holds no duration for it and only asks whether the key is there,
+> which is what keeps the two Workers from needing to agree on a number that
+> the Terraform module derives from the broker's cron anyway.
+>
 > **One case this does not cover:** a hand-made *gradual* deployment, with two
 > versions serving side by side. The old one goes on minting unrecorded for as
 > long as the rollout lasts, which can outlast the five minutes. The Terraform
@@ -257,6 +274,7 @@ One line per turn, as JSON.
 | `rotation.handover_undated` | The store didn't say when the secret was last written, so the barrier is measured from the slot token instead, which runs early. |
 | `rotation.ledger_warming` | The ledger doesn't yet reach back past the longest credential an unrecorded mint could have made. Nothing is rolled. Normal for a day after an upgrade, and it says when it clears. |
 | `rotation.ledger_unstarted` | The broker has never recorded a mint, so an empty ledger says nothing. Either it has served no request yet, or it's a build that keeps no ledger. |
+| `rotation.ledger_stopped` | The records started and then stopped: `ledger:alive` has lapsed, so either a broker that keeps no ledger is running, or the one that does has missed several hourly crons. Nothing is rolled **or extended** until it comes back. Worth an alert — this one does not clear itself. |
 | `rotation.ledger_unreadable` | A key under the prefix didn't parse — the broker and rotator disagree about the format. Rotation has stopped. |
 | `rotation.slot_running_out` | A slot no longer has enough life to reach its next preparation. **This is the one that matters.** |
 | `rotation.failed` | The turn stopped, and it may have changed something first. See below. |

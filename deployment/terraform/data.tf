@@ -47,6 +47,22 @@ locals {
 data "http" "index_js" {
   count = var.worker_dir == null ? 1 : 0
   url   = local.release_assets["index.js"]
+
+  lifecycle {
+    # The authoritative place for this check, because what the hazard turns on
+    # is where the *broker* came from, not where the rotator did.
+    #
+    # The rotator's own downloads carry it too, but they cannot stand in for
+    # this one: they are skipped whenever `rotator_worker_dir` is set, and that
+    # combination — a locally built rotator over a downloaded broker — is
+    # exactly the one that would otherwise accept a pre-ledger release and
+    # leave a stale `ledger:epoch` for a rotator that believes records were
+    # being kept.
+    precondition {
+      condition     = !local.rotation || local.rotator_in_release
+      error_message = local.rotator_missing
+    }
+  }
 }
 
 data "http" "index_bg_wasm" {

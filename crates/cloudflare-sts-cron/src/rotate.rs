@@ -540,6 +540,12 @@ pub fn report(outcome: &Outcome) {
             Reach::Warming { until } => {
                 info!(event = "rotation.ledger_warming", until = until);
             }
+            // The records started and then stopped: a broker that keeps no
+            // ledger is running, or the one that does has been down for
+            // several of its own cron periods. Rotation is held until it
+            // comes back, which is the safe direction but not a quiet one —
+            // slots stop being extended too, so this has to be looked at.
+            Reach::Stopped => warn!(event = "rotation.ledger_stopped", reach = %reach),
             // The broker has never recorded a mint. Either it has served no
             // request since the upgrade, or it is an older build that doesn't
             // write the ledger at all — and the second of those will never

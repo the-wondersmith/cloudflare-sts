@@ -132,6 +132,15 @@ resource "cloudflare_worker_version" "this" {
       name         = "CLOUDFLARE_STS_API_LEDGER_KV"
       type         = "kv_namespace"
       namespace_id = cloudflare_workers_kv_namespace.policy.id
+      },
+      {
+        # How long the broker's "still recording" key lives. Derived from the
+        # broker's own cron period rather than written beside it, so the thing
+        # that refreshes the key and the thing that decides when it lapses
+        # cannot drift: see `local.broker_beat_seconds`.
+        name = "CLOUDFLARE_STS_API_LEDGER_HEARTBEAT"
+        type = "plain_text"
+        text = tostring(local.broker_beat_seconds)
     }] : [],
   )
 }
@@ -164,11 +173,25 @@ resource "cloudflare_workers_custom_domain" "this" {
   depends_on = [cloudflare_workers_deployment.this]
 }
 
-# Hourly cleanup of expired cloudflare-sts:* tokens.
+# Hourly cleanup of expired cloudflare-sts:* tokens — and, on a deployment
+# that has opted into rotation, the run that refreshes the ledger heartbeat.
 resource "cloudflare_workers_cron_trigger" "this" {
   account_id  = var.account_id
   script_name = cloudflare_worker.this.name
-  schedules   = [{ cron = "17 * * * *" }]
+  schedules   = [{ cron = local.broker_cron }]
 
   depends_on = [cloudflare_workers_deployment.this]
+
+  lifecycle {
+    # The heartbeat's lifetime is computed from `local.broker_period_seconds`,
+    # which is only true of this cron for as long as it stays hourly. Editing
+    # the schedule to anything else without changing that number would make
+    # the broker refresh the key more slowly than it expires, every rotation
+    # would report a broker that had stopped, and nothing would roll until
+    # slots began running out. So the pair is checked rather than trusted.
+    precondition {
+      condition     = local.broker_cron_is_hourly
+      error_message = "local.broker_cron must stay an hourly schedule (\"<minute> * * * *\"); local.broker_period_seconds and the ledger heartbeat are derived from it."
+    }
+  }
 }

@@ -1417,6 +1417,42 @@ async fn the_scheduled_cleanup_deletes_only_expired_broker_tokens() {
     );
 }
 
+/// The cron is what makes the heartbeat mean anything. It fires whether or not
+/// the broker is serving requests, so an idle-but-current deployment keeps
+/// saying it is still recording — which is exactly the case a `child:` listing
+/// cannot tell apart from a broker that records nothing.
+///
+/// Written before the token cleanup, deliberately: the cleanup talks to
+/// Cloudflare and can fail on its own, and a heartbeat behind it would lapse
+/// every time it did, stopping rotation for a reason that has nothing to do
+/// with the ledger.
+#[tokio::test]
+async fn refreshes_the_heartbeat_on_every_cron_run() {
+    let _t = start().await;
+
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let first = kv_text("ledger:alive").expect("the cron should say the ledger is still kept");
+    let first: u64 = first.trim().parse().expect("a unix second");
+    assert!(first <= now() + 1, "the heartbeat {first} is in the future");
+
+    // Unlike the epoch, this one is rewritten every time. A key that is only
+    // ever created says nothing about whether the broker that created it is
+    // still the one running. Compared rather than required to differ, since
+    // two runs this close together can share a second.
+    let res = call(Method::GET, "/__scheduled?cron=17+*+*+*+*").await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let second: u64 = kv_text("ledger:alive")
+        .expect("the heartbeat should still be there after a second run")
+        .trim()
+        .parse()
+        .expect("a unix second");
+    assert!(
+        second >= first,
+        "the heartbeat went backwards: {second} < {first}"
+    );
+}
+
 mod several_scopes {
     use super::*;
 

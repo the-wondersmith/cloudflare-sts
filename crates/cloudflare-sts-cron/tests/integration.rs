@@ -1059,6 +1059,86 @@ async fn wont_roll_against_the_placeholder_terraform_creates_the_epoch_with() {
     assert!(world.calls("PATCH", "secrets").is_empty());
 }
 
+/// A settled epoch says the records *began* long enough ago. It cannot say
+/// they are still being kept, because the broker writes it once and never
+/// moves it — so it survives that broker being replaced by one with no ledger
+/// at all, deployed outside Terraform where the module can't refuse it.
+///
+/// The heartbeat is what closes that. The broker rewrites it every cron run
+/// with a TTL spanning several, so it lapses on its own once a broker that
+/// keeps no ledger is the one running. Without this the empty listing below
+/// reads as "the slot is clear" and the roll kills live, unrecorded
+/// credentials.
+#[tokio::test]
+async fn wont_roll_when_the_broker_has_stopped_keeping_the_ledger() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    // Everything the roll normally wants: a long-settled epoch and nothing
+    // outstanding. Only the heartbeat is missing.
+    seed_full(&[], Some((now() - 25 * HOUR).to_string()), false).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "a broker that stopped checking in can be minting credentials it isn't recording, so an \
+         empty listing says nothing"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "nothing should be published"
+    );
+}
+
+/// And it has to block the *extension* as well as the roll.
+///
+/// Extending is the quieter half of a turn, and letting it through would be
+/// the rotator pushing a slot's expiry out on the strength of records nothing
+/// is keeping — the same bad inference, just without the immediate kill.
+#[tokio::test]
+async fn wont_extend_when_the_broker_has_stopped_keeping_the_ledger() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed_full(&[], Some((now() - 25 * HOUR).to_string()), false).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.calls("PUT", "tokens").is_empty(),
+        "no slot should have its expiry moved while the ledger's upkeep is in doubt"
+    );
+}
+
+/// The heartbeat is only consulted once the epoch has settled, and that order
+/// matters for the first turns after rotation is switched on: Terraform
+/// creates the epoch key, the broker's first cron is up to an hour away, and
+/// reporting a broker that *stopped* when it simply hasn't started yet would
+/// send an operator looking for a rollback that never happened.
+#[tokio::test]
+async fn reports_warming_rather_than_stopped_during_the_first_day() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    // An epoch minutes old, and no heartbeat yet — exactly the state between
+    // the apply and the broker's next cron.
+    seed_full(&[], Some((now() - 5 * 60).to_string()), false).await;
+    turn().await;
+
+    let world = world();
+    assert!(
+        world.writes_to(SLOT_B).is_empty(),
+        "the warm-up blocks the roll on its own"
+    );
+}
+
 /// `sides()` stops the turn when either slot is unusable, and the re-read
 /// before the roll has to repeat that rule rather than be a way past it.
 ///

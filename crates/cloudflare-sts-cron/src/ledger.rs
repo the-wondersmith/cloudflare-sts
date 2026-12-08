@@ -75,20 +75,51 @@ const KIND: &str = "child";
 /// error rather than a state anything has to recover from.
 ///
 /// What remains is a broker deployed *outside* Terraform — `wrangler deploy`,
-/// the dashboard, a local build — which no amount of care here can see. That
-/// build mints without recording and leaves the key alone, so a later
-/// re-upgrade finds an epoch old enough to look settled while unrecorded
-/// credentials are still live. Nothing here can detect it: a broker that
-/// writes nothing is, from KV, indistinguishable from a broker nobody is
-/// calling — which is precisely the case the hourly cron write exists to
-/// serve, so the two cannot be told apart by waiting either. The remedy is out
-/// of band and documented in the README: delete `ledger:epoch` afterwards,
-/// which restarts the wait.
+/// the dashboard, a local build — which the module cannot see by definition.
+/// That build mints without recording and leaves this key alone, so on its own
+/// this key would age into something that looks settled while unrecorded
+/// credentials are live.
+///
+/// [`ALIVE`] is what closes that one, and it closes it here rather than in
+/// Terraform: a key the broker has to keep rewriting lapses when the broker
+/// that was writing it is gone, whatever deployed the replacement. It is also
+/// what makes the old objection — that a broker writing nothing looks exactly
+/// like a broker nobody is calling — stop being true, because the hourly cron
+/// refreshes it on an idle deployment too.
 ///
 /// A value this can't parse as a count of seconds — including the `unmarked`
 /// placeholder the module creates the key with — means the same as the key
 /// being absent: no moment to measure from, so nothing can be concluded.
 const EPOCH: &str = "ledger:epoch";
+
+/// The key the broker refreshes every cron run to say it is *still* keeping
+/// the ledger.
+///
+/// Must match `ledger::ALIVE` in the broker, pinned on both sides like
+/// [`EPOCH`].
+///
+/// # Why presence is the whole test
+///
+/// The broker writes this with a Workers KV TTL spanning several of its own
+/// cron periods, so the threshold lives entirely on the writing side. This
+/// crate deliberately holds no duration for it and makes no comparison: the
+/// broker is the only Worker that knows its own cadence, and a copy of that
+/// number here would be a second source of truth that drifts silently the
+/// first time the cron changes. The key being there means a broker that keeps
+/// a ledger ran recently; the key being gone means one didn't.
+///
+/// # What it catches that [`EPOCH`] cannot
+///
+/// The epoch says when records began and is never moved, which makes it blind
+/// to the broker being *replaced* by one that records nothing — a rollback
+/// deployed outside Terraform, or a binding removed by hand. That broker goes
+/// on minting while the epoch sits there ageing into something that looks
+/// settled, and the roll it unblocks kills live, unrecorded credentials.
+///
+/// A key that has to be rewritten cannot be fooled that way, and it separates
+/// the two cases the `child:` listing famously cannot: a broker nobody is
+/// calling still refreshes this, because the cron fires on an idle deployment.
+const ALIVE: &str = "ledger:alive";
 
 /// The broker's own ceiling on `max_ttl`, which it has refused to exceed since
 /// before the ledger existed. Nothing an older build minted can outlive the
@@ -132,6 +163,9 @@ pub enum Reach {
     /// No epoch at all: nothing has ever been recorded here, so an empty
     /// listing says nothing whatever.
     Unknown,
+    /// The records began long enough ago, but the broker keeping them has
+    /// stopped checking in, so they cannot be assumed to still be complete.
+    Stopped,
 }
 
 impl std::fmt::Display for Reach {
@@ -140,6 +174,7 @@ impl std::fmt::Display for Reach {
             Self::Complete => write!(f, "complete"),
             Self::Warming { until } => write!(f, "incomplete until {until}"),
             Self::Unknown => write!(f, "never started"),
+            Self::Stopped => write!(f, "started but no longer being kept"),
         }
     }
 }
@@ -166,6 +201,17 @@ impl std::fmt::Display for Reach {
 /// broker had served a single request, which is a thing to wait out, not a
 /// fault.
 ///
+/// # And why the epoch isn't enough on its own
+///
+/// The epoch is written once and never moved, so it describes the broker that
+/// wrote it and not the one running now. Replace that broker with one that
+/// keeps no ledger — a rollback deployed outside Terraform, a binding removed
+/// by hand — and the epoch goes on ageing into something that looks settled
+/// while mints go unrecorded. [`ALIVE`] closes that: the broker has to keep
+/// rewriting it, so it lapses on its own when the broker that was keeping the
+/// ledger is gone, and the turn stops at [`Reach::Stopped`] instead of rolling
+/// a slot whose credentials nothing can enumerate.
+///
 /// # Errors
 ///
 /// That Workers KV refused the read. Nothing is concluded from a question that
@@ -185,10 +231,23 @@ pub async fn reach(kv: &KvStore, now: u64) -> Result<Reach, String> {
         return Ok(Reach::Unknown);
     };
     let until = epoch.saturating_add(SETTLED);
-    Ok(if now >= until {
+    if now < until {
+        return Ok(Reach::Warming { until });
+    }
+    // Only once the epoch has settled. During the warm-up the turn is waiting
+    // regardless, and a deployment that has just switched rotation on has not
+    // necessarily reached its first broker cron yet — reporting a broker that
+    // has stopped, when what is really happening is that it hasn't started,
+    // would be alarming and wrong.
+    let alive = kv
+        .get(ALIVE)
+        .text()
+        .await
+        .map_err(|why| format!("the ledger heartbeat can't be read: {why}"))?;
+    Ok(if alive.is_some() {
         Reach::Complete
     } else {
-        Reach::Warming { until }
+        Reach::Stopped
     })
 }
 
@@ -358,6 +417,20 @@ mod tests {
     fn reads_the_epoch_key_the_broker_has_to_write() {
         assert_eq!(EPOCH, "ledger:epoch");
         assert!(!EPOCH.starts_with(&format!("{KIND}:")));
+    }
+
+    /// Pinned against the broker's
+    /// `keeps_the_heartbeat_apart_from_the_epoch_and_the_drain_prefix`, for
+    /// the same reason as the epoch — except that drift here fails the other
+    /// way round and is therefore worse. A heartbeat this crate looks for
+    /// under the wrong name is always absent, so every turn reports a broker
+    /// that has stopped and rotation never happens; slots then run down to
+    /// their expiry, which nothing can undo.
+    #[test]
+    fn reads_the_heartbeat_key_the_broker_has_to_refresh() {
+        assert_eq!(ALIVE, "ledger:alive");
+        assert_ne!(ALIVE, EPOCH);
+        assert!(!ALIVE.starts_with(&format!("{KIND}:")));
     }
 
     /// The wait is the broker's own ceiling on `max_ttl`, which bounds how long

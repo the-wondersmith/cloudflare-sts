@@ -477,6 +477,7 @@ run "rejects_a_release_from_before_the_rotator" {
   }
 
   expect_failures = [
+    data.http.index_js,
     data.http.rotator_index_js,
     data.http.rotator_index_bg_wasm,
   ]
@@ -539,6 +540,74 @@ run "takes_a_release_from_before_the_rotator_without_rotation" {
     condition     = length(data.http.rotator_index_js) == 0 && length(cloudflare_workers_kv.ledger_epoch) == 0
     error_message = "without token_rotation there should be no rotator download and no epoch key"
   }
+}
+
+# The same refusal when only the *rotator* is built locally.
+#
+# This is the combination the rotator's own preconditions cannot catch: with
+# `rotator_worker_dir` set, both rotator downloads have `count = 0`, so a
+# downloaded pre-ledger broker would sail through on their silence and leave a
+# stale `ledger:epoch` under a rotator that believes records were kept. The
+# check belongs on the broker's download, where the provenance that matters is.
+run "rejects_a_pre_rotator_release_even_with_a_local_rotator" {
+  command = plan
+
+  override_data {
+    target = data.github_release.this
+    values = {
+      assets = [
+        {
+          name                 = "index.js"
+          browser_download_url = "https://example.com/index.js"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 2
+          label                = ""
+          node_id              = "RA_test2"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/2"
+        },
+        {
+          name                 = "index_bg.wasm.base64"
+          browser_download_url = "https://example.com/index_bg.wasm.base64"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 3
+          label                = ""
+          node_id              = "RA_test3"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/3"
+        },
+        {
+          name                 = "SHA256SUMS"
+          browser_download_url = "https://example.com/SHA256SUMS"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 4
+          label                = ""
+          node_id              = "RA_test4"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/4"
+        },
+      ]
+    }
+  }
+
+  variables {
+    release_tag        = "v0.23.2"
+    rotator_worker_dir = "tests/fixtures/crates/cloudflare-sts-cron/out"
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [data.http.index_js]
 }
 
 run "rejects_a_file_that_doesnt_match_sha256sums" {
@@ -1138,6 +1207,16 @@ run "doesnt_give_the_broker_a_ledger_when_rotation_is_off" {
     error_message = "the broker must not be bound to a mint ledger unless token_rotation is set"
   }
 
+  # Nor the heartbeat. A rotationless broker writes no key every hour, which
+  # is the whole of the promise that opting out leaves its behaviour alone.
+  assert {
+    condition = length([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding if binding.name == "CLOUDFLARE_STS_API_LEDGER_HEARTBEAT"
+    ]) == 0
+    error_message = "the broker must not be given a heartbeat unless token_rotation is set"
+  }
+
   # And the policy binding is still there, because that is not optional.
   assert {
     condition = length([
@@ -1168,6 +1247,36 @@ run "gives_the_broker_a_ledger_when_rotation_is_on" {
       binding if binding.name == "CLOUDFLARE_STS_API_LEDGER_KV"
     ]) == 1
     error_message = "a rotating deployment's broker must keep the mint ledger"
+  }
+
+  # The heartbeat's lifetime rides with the ledger binding, and the broker
+  # refuses to start without it. Bound apart, the broker would keep a ledger
+  # nothing confirmed was still being kept, and the rotator would decline every
+  # roll until the slots ran out.
+  assert {
+    condition = length([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding if binding.name == "CLOUDFLARE_STS_API_LEDGER_HEARTBEAT"
+    ]) == 1
+    error_message = "the ledger binding must come with the heartbeat's lifetime"
+  }
+
+  # Derived from the broker's cron, not written beside it: three hourly
+  # periods, so two runs can be missed before the key lapses.
+  assert {
+    condition = one([
+      for binding in cloudflare_worker_version.this.bindings :
+      binding.text if binding.name == "CLOUDFLARE_STS_API_LEDGER_HEARTBEAT"
+    ]) == "10800"
+    error_message = "the heartbeat should outlast the broker's cron by the configured tolerance"
+  }
+
+  # It has to lapse well inside the broker's own 24h ceiling on max_ttl. A
+  # heartbeat that outlived an unrecorded credential would announce the broker
+  # was gone only after the thing it was protecting had already expired.
+  assert {
+    condition     = local.broker_beat_seconds > local.broker_period_seconds && local.broker_beat_seconds < 24 * 3600
+    error_message = "the heartbeat must outlast one cron period and lapse inside the broker's max_ttl ceiling"
   }
 
   # The rotator reads the ledger the broker writes, so they have to name the
