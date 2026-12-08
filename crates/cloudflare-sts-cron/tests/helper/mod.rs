@@ -431,9 +431,27 @@ pub async fn seed_raw(keys: &[String], epoch: Option<String>) {
 /// `true`, because a broker that is up and current is what every other
 /// scenario means by a ledger.
 pub async fn seed_full(keys: &[String], epoch: Option<String>, alive: bool) {
+    seed_certified(keys, epoch, alive, None).await;
+}
+
+/// The same again, with the heartbeat certifying an epoch of its own.
+///
+/// The broker always writes the two in step; they come apart only in the
+/// window where a recovery lands between the rotator's two reads.
+pub async fn seed_certified(
+    keys: &[String],
+    epoch: Option<String>,
+    alive: bool,
+    alive_epoch: Option<String>,
+) {
     let response = reqwest::Client::new()
         .post(ROTATOR)
-        .json(&serde_json::json!({ "keys": keys, "epoch": epoch, "alive": alive }))
+        .json(&serde_json::json!({
+            "keys": keys,
+            "epoch": epoch,
+            "alive": alive,
+            "alive_epoch": alive_epoch,
+        }))
         .send()
         .await
         .expect("the rotator answers");

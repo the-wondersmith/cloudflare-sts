@@ -107,12 +107,23 @@ const EPOCH: &str = "ledger:epoch";
 /// records nothing, which is exactly the pair this tells apart — and it tells
 /// them apart because the cron fires on an idle deployment too.
 ///
-/// Presence is the whole of the signal; the value is a timestamp only so that
-/// an operator reading the key by hand can see how fresh it is. Keeping the
-/// threshold in the TTL rather than in a comparison is what stops the two
-/// Workers needing to agree on a duration: the broker is the only side that
-/// has to know its own cadence, and the rotator just asks whether the key is
-/// there.
+/// Keeping the *threshold* in the TTL rather than in a comparison is what
+/// stops the two Workers needing to agree on a duration: the broker is the
+/// only side that has to know its own cadence.
+///
+/// # The value is the epoch this heartbeat certifies
+///
+/// Not a timestamp of its own. The rotator has two questions — how far back do
+/// the records reach, and are they still being kept — and reading them from
+/// two keys means it can combine an answer to the first with an answer to the
+/// second taken at a different instant. That pair can describe a state that
+/// never existed: the old settled epoch alongside the heartbeat of the run
+/// that just replaced it, which reads as "records complete" at precisely the
+/// moment they are not.
+///
+/// Stating the epoch here makes the two answers one fact written at one
+/// instant, so the combination is always a state the broker was actually in.
+/// See `reach` in the rotator for the other half of this.
 ///
 /// Outside the `child:` prefix, like [`EPOCH`], so a drain listing never sees
 /// it.
@@ -165,18 +176,22 @@ const ALIVE: &str = "ledger:alive";
 /// that placeholder into a real epoch, and the rotator refuses to roll until
 /// it has. Reading "there is a key" as "there is an epoch" would leave the
 /// placeholder in place forever and stop the rotation ever starting.
-fn marked(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim().parse::<u64>().is_ok())
+fn epoch_of(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()
 }
 
-pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
+fn marked(value: Option<&str>) -> bool {
+    epoch_of(value).is_some()
+}
+
+pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<u64, String> {
     let seen = kv
         .get(EPOCH)
         .text()
         .await
         .map_err(|why| format!("the ledger epoch can't be read: {why}"))?;
-    if marked(seen.as_deref()) {
-        return Ok(());
+    if let Some(epoch) = epoch_of(seen.as_deref()) {
+        return Ok(epoch);
     }
     // Several requests can find it unmarked at once and all try to write it.
     // Workers KV takes one write per second to a given key, so under a burst
@@ -193,9 +208,10 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
         .execute()
         .await;
     match put {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(now),
         Err(why) => match kv.get(EPOCH).text().await {
-            Ok(seen) if marked(seen.as_deref()) => Ok(()),
+            Ok(seen) => epoch_of(seen.as_deref())
+                .ok_or_else(|| format!("the ledger epoch can't be written: {why}")),
             _ => Err(format!("the ledger epoch can't be written: {why}")),
         },
     }
@@ -214,13 +230,16 @@ pub async fn mark_epoch(kv: &KvStore, now: u64) -> Result<(), String> {
 /// says nothing about whether the broker that created it is still the one
 /// running.
 ///
+/// Takes `epoch` rather than the current time: the value is the epoch this run
+/// confirmed, which is what lets the rotator read both facts from one key.
+///
 /// # Errors
 ///
 /// That Workers KV refused the write. The caller logs it and carries on: one
 /// missed beat is covered by the TTL spanning several periods, and a run of
 /// them should stop rotation, which is what letting the key lapse does.
-async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
-    kv.put(ALIVE, now.to_string())
+async fn beat(kv: &KvStore, ttl: u64, epoch: u64) -> Result<(), String> {
+    kv.put(ALIVE, epoch.to_string())
         .map_err(|why| format!("the ledger heartbeat can't be written: {why}"))?
         .expiration_ttl(ttl)
         .execute()
@@ -260,8 +279,11 @@ async fn beat(kv: &KvStore, ttl: u64, now: u64) -> Result<(), String> {
 /// token cleanup, which has nothing to do with any of this.
 pub async fn upkeep(kv: &KvStore, ttl: u64, now: u64) -> Result<bool, String> {
     let resumed = resume(kv, now).await?;
-    beat(kv, ttl, now).await?;
-    mark_epoch(kv, now).await?;
+    // The epoch before the heartbeat, because the heartbeat states it. Writing
+    // one that certified an epoch this run hadn't established yet would be the
+    // same mismatch the value exists to rule out, just manufactured here.
+    let epoch = mark_epoch(kv, now).await?;
+    beat(kv, ttl, epoch).await?;
     Ok(resumed)
 }
 

@@ -127,6 +127,13 @@ struct Seed {
     /// threshold is the key's own TTL, which lives on the broker.
     #[serde(default = "present")]
     alive: bool,
+    /// What the heartbeat certifies, when that has to differ from `epoch`.
+    ///
+    /// Defaults to `epoch`, which is what the broker always writes. A test
+    /// sets it apart to stand in for a recovery landing between the rotator's
+    /// two reads — the one pairing the two keys can never legitimately show.
+    #[serde(default)]
+    alive_epoch: Option<String>,
 }
 
 #[cfg(feature = "stand-ins")]
@@ -174,7 +181,12 @@ async fn seed_ledger(env: &Env, seed: &Seed) -> std::result::Result<(), String> 
         .await
         .map_err(|why| format!("the heartbeat can't be cleared: {why}"))?;
     if seed.alive {
-        kv.put("ledger:alive", "1")
+        let certifies = seed
+            .alive_epoch
+            .clone()
+            .or_else(|| seed.epoch.clone())
+            .unwrap_or_else(|| "0".into());
+        kv.put("ledger:alive", certifies)
             .map_err(|why| format!("the heartbeat can't be written: {why}"))?
             .execute()
             .await

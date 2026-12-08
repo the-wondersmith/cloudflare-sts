@@ -1435,6 +1435,16 @@ async fn refreshes_the_heartbeat_on_every_cron_run() {
     let first: u64 = first.trim().parse().expect("a unix second");
     assert!(first <= now() + 1, "the heartbeat {first} is in the future");
 
+    // The value is the epoch this run confirmed, not a timestamp of its own.
+    // That is what lets the rotator read "how far back do the records reach"
+    // and "are they still being kept" as one fact rather than two it has to
+    // pair up across separate reads.
+    assert_eq!(
+        kv_text("ledger:epoch").as_deref().map(str::trim),
+        Some(first.to_string().as_str()),
+        "the heartbeat should name the epoch it certifies"
+    );
+
     // Unlike the epoch, this one is rewritten every time. A key that is only
     // ever created says nothing about whether the broker that created it is
     // still the one running. Compared rather than required to differ, since
@@ -1491,9 +1501,15 @@ async fn restarts_the_warm_up_when_recording_resumes_after_a_gap() {
         after.abs_diff(now() as u64) < 300,
         "the new epoch {after} should be about now, so the warm-up starts over"
     );
-    assert!(
-        kv_text("ledger:alive").is_some(),
-        "the heartbeat should be writing again"
+    assert_eq!(
+        kv_text("ledger:alive")
+            .expect("the heartbeat should be writing again")
+            .trim()
+            .parse::<u64>()
+            .expect("a unix second"),
+        after,
+        "the heartbeat must certify the epoch the recovery just established, or a turn reading \
+         the two could pair this with the epoch from before it"
     );
 
     // And the run after that leaves it alone: the heartbeat is there, so there

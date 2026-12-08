@@ -139,8 +139,15 @@ Then set `token_rotation` in the Terraform module; see
 > *down* for a few hours stops rotation — the same signal, the same safe
 > direction, but a stall, so `rotation.ledger_stopped` deserves an alert.
 >
-> The threshold lives entirely in the key's TTL, on the broker's side. The
-> rotator holds no duration for it and only asks whether the key is there,
+> The key's value is the epoch it certifies, and that matters: the rotator
+> reads the two keys separately, so a recovery landing in between would
+> otherwise pair the old settled epoch with the new heartbeat — a state no
+> broker was ever in, reading as "records complete" at the moment a gap has
+> just been found. Each key naming its own epoch lets the rotator take the
+> later of the two, so any mismatch resolves into a warm-up rather than a roll.
+>
+> The staleness threshold still lives entirely in the key's TTL, on the
+> broker's side. The rotator holds no duration for it,
 > which is what keeps the two Workers from needing to agree on a number that
 > the Terraform module derives from the broker's cron anyway.
 >

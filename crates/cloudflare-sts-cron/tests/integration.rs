@@ -1266,6 +1266,101 @@ async fn doesnt_touch_slots_that_arent_running_out() {
     );
 }
 
+/// A recovery landing between the turn's two ledger reads.
+///
+/// `reach` reads the epoch and then the heartbeat, and the broker can write
+/// both in between: `upkeep` finds a gap, moves the epoch to now, and writes a
+/// fresh heartbeat. The turn would then hold the *old* settled epoch next to
+/// the *new* heartbeat — a pair no broker was ever in, reading as "the records
+/// are complete" at exactly the moment a gap has just been found. Rolling on
+/// it kills credentials the broker that was running never recorded.
+///
+/// The heartbeat naming its own epoch is what makes the mismatch visible, and
+/// taking the later of the two is what makes it resolve the safe way.
+#[tokio::test]
+async fn wont_roll_when_the_heartbeat_certifies_a_newer_epoch_than_the_key() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    // The epoch key still holds the long-settled value the turn would read
+    // first; the heartbeat is the one a recovery just wrote.
+    seed_certified(
+        &[],
+        Some((now() - 25 * HOUR).to_string()),
+        true,
+        Some(now().to_string()),
+    )
+    .await;
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.token(SLOT_B).value,
+        "slot-b-value",
+        "a heartbeat certifying a fresh epoch means the warm-up has restarted, whatever the \
+         epoch key still says"
+    );
+    assert!(
+        world.calls("PATCH", "secrets").is_empty(),
+        "nothing should be published"
+    );
+}
+
+/// And the mismatch the other way round, which is the same read race with the
+/// staleness on the other key: a heartbeat still naming the pre-recovery epoch
+/// against an epoch key the recovery has already moved.
+#[tokio::test]
+async fn wont_roll_when_the_epoch_key_is_newer_than_the_heartbeat() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed_certified(
+        &[],
+        Some(now().to_string()),
+        true,
+        Some((now() - 25 * HOUR).to_string()),
+    )
+    .await;
+    turn().await;
+
+    let world = world();
+    assert_eq!(
+        world.token(SLOT_B).value,
+        "slot-b-value",
+        "the later epoch governs, so a stale heartbeat cannot vouch for records that restarted"
+    );
+}
+
+/// The ordinary case the two above are departures from: both keys agree on a
+/// long-settled epoch, so the turn rolls.
+#[tokio::test]
+async fn rolls_when_both_keys_agree_the_records_are_settled() {
+    start().await;
+    {
+        let mut world = world();
+        world.ready(now() - 2 * HOUR);
+    }
+    seed_certified(
+        &[],
+        Some((now() - 25 * HOUR).to_string()),
+        true,
+        Some((now() - 25 * HOUR).to_string()),
+    )
+    .await;
+    turn().await;
+
+    let world = world();
+    assert_ne!(
+        world.token(SLOT_B).value,
+        "slot-b-value",
+        "a settled epoch both keys agree on should roll"
+    );
+}
+
 /// `sides()` stops the turn when either slot is unusable, and the re-read
 /// before the roll has to repeat that rule rather than be a way past it.
 ///

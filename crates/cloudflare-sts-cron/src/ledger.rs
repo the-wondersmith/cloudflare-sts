@@ -98,15 +98,25 @@ const EPOCH: &str = "ledger:epoch";
 /// Must match `ledger::ALIVE` in the broker, pinned on both sides like
 /// [`EPOCH`].
 ///
-/// # Why presence is the whole test
+/// # Why its lifetime is the whole threshold
 ///
 /// The broker writes this with a Workers KV TTL spanning several of its own
-/// cron periods, so the threshold lives entirely on the writing side. This
-/// crate deliberately holds no duration for it and makes no comparison: the
-/// broker is the only Worker that knows its own cadence, and a copy of that
-/// number here would be a second source of truth that drifts silently the
-/// first time the cron changes. The key being there means a broker that keeps
-/// a ledger ran recently; the key being gone means one didn't.
+/// cron periods, so the staleness threshold lives entirely on the writing
+/// side. This crate deliberately holds no duration for it: the broker is the
+/// only Worker that knows its own cadence, and a copy of that number here
+/// would be a second source of truth that drifts silently the first time the
+/// cron changes. The key being there means a broker that keeps a ledger ran
+/// recently; the key being gone means one didn't.
+///
+/// # Why it names an epoch
+///
+/// Because [`reach`] has two questions and this crate cannot ask them at one
+/// instant. Reading [`EPOCH`] and then this key leaves room for the broker to
+/// recover in between, which hands back the *old* settled epoch paired with
+/// the *new* heartbeat — a combination no broker was ever in, and one that
+/// reads as "the records are complete" at precisely the moment a gap has just
+/// been found. Carrying the epoch here makes each key self-describing, so
+/// `reach` can take the later of the two and refuse anything that disagrees.
 ///
 /// # What it catches that [`EPOCH`] cannot
 ///
@@ -227,28 +237,45 @@ pub async fn reach(kv: &KvStore, now: u64) -> Result<Reach, String> {
     };
     // An epoch that doesn't parse is the same situation as one that is absent:
     // there is no moment to measure from, so nothing can be concluded.
-    let Ok(epoch) = epoch.trim().parse::<u64>() else {
+    let Some(epoch) = parse_epoch(&epoch) else {
         return Ok(Reach::Unknown);
     };
-    let until = epoch.saturating_add(SETTLED);
-    if now < until {
-        return Ok(Reach::Warming { until });
-    }
-    // Only once the epoch has settled. During the warm-up the turn is waiting
-    // regardless, and a deployment that has just switched rotation on has not
-    // necessarily reached its first broker cron yet — reporting a broker that
-    // has stopped, when what is really happening is that it hasn't started,
-    // would be alarming and wrong.
     let alive = kv
         .get(ALIVE)
         .text()
         .await
         .map_err(|why| format!("the ledger heartbeat can't be read: {why}"))?;
-    Ok(if alive.is_some() {
-        Reach::Complete
+    // No heartbeat over a real epoch: a broker that kept records has stopped.
+    //
+    // Checked before the warm-up rather than after, now that the heartbeat
+    // carries its own epoch — a recovery moves the epoch to the present, so
+    // this is not the "it hasn't started yet" case the ordering used to guard
+    // against. Both outcomes block the turn regardless, so the choice is about
+    // which one an operator is told.
+    let Some(certified) = alive.as_deref().and_then(parse_epoch) else {
+        return Ok(Reach::Stopped);
+    };
+    // The newer of the two, which is the whole point of the heartbeat stating
+    // an epoch at all.
+    //
+    // These are two reads, and the broker can write between them: a turn can
+    // read the epoch from before a recovery and the heartbeat from after it,
+    // a pair describing a state that never existed and that reads as "records
+    // complete" at exactly the moment they are not. Taking the later epoch
+    // makes any such mismatch resolve the safe way — the turn waits out a
+    // warm-up it may not have needed, and the next one sees a settled pair.
+    let epoch = epoch.max(certified);
+    let until = epoch.saturating_add(SETTLED);
+    Ok(if now < until {
+        Reach::Warming { until }
     } else {
-        Reach::Stopped
+        Reach::Complete
     })
+}
+
+/// A value from either ledger key as a count of seconds, if it is one.
+fn parse_epoch(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()
 }
 
 /// The width expiry is zero-padded to. Ten digits holds every Unix second
