@@ -12,6 +12,33 @@ locals {
   release_assets = var.worker_dir != null ? {} : {
     for asset in data.github_release.this[0].assets : asset.name => asset.browser_download_url
   }
+
+  # Whether this release carries a rotator at all — and so, whether its broker
+  # keeps a mint ledger.
+  #
+  # The two ship from one tag, which makes "old enough to have no rotator" and
+  # "old enough to keep no ledger" the same set of releases. That is what lets
+  # this be decided here rather than left to an operator: rotation pointed at a
+  # release from before the ledger is refused at plan time, so the module can
+  # never stand up a rotator over a broker that records nothing.
+  #
+  # Checked by name rather than by downloading, because the point is to say so
+  # before the download is attempted. Without it the failure is a bare "Invalid
+  # index" on a URL lookup, which says nothing about what is actually wrong.
+  rotator_in_release = alltrue([
+    for name in ["cron-index.js", "cron-index_bg.wasm.base64"] :
+    contains(keys(local.release_assets), name)
+  ])
+
+  # The message both rotator downloads give, so the two can't drift.
+  rotator_missing = format(
+    "This release carries no rotator: %s has no %s. The rotator and the broker's mint ledger ship from one tag, so a release without the rotator is also a broker that records none of the R2 credentials it mints — and rotation reads those records to decide when a slot is safe to roll. Set release_tag to a release that has it, or leave token_rotation unset.",
+    var.release_tag,
+    join(" or ", [
+      for name in ["cron-index.js", "cron-index_bg.wasm.base64"] :
+      name if !contains(keys(local.release_assets), name)
+    ])
+  )
 }
 
 # The Worker's modules: index.js, worker-build's output, which imports the wasm.
@@ -37,12 +64,26 @@ data "http" "sha256sums" {
 # build is given.
 data "http" "rotator_index_js" {
   count = local.rotation && local.rotator_dir == null ? 1 : 0
-  url   = local.release_assets["cron-index.js"]
+  url   = lookup(local.release_assets, "cron-index.js", "")
+
+  lifecycle {
+    precondition {
+      condition     = local.rotator_in_release
+      error_message = local.rotator_missing
+    }
+  }
 }
 
 data "http" "rotator_index_bg_wasm" {
   count = local.rotation && local.rotator_dir == null ? 1 : 0
-  url   = local.release_assets["cron-index_bg.wasm.base64"]
+  url   = lookup(local.release_assets, "cron-index_bg.wasm.base64", "")
+
+  lifecycle {
+    precondition {
+      condition     = local.rotator_in_release
+      error_message = local.rotator_missing
+    }
+  }
 }
 
 locals {

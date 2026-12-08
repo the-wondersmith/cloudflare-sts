@@ -412,6 +412,135 @@ run "rejects_a_checksum_mismatch_on_the_rotator_too" {
   ]
 }
 
+# A release from before token rotation existed carries no rotator, and its
+# broker keeps no mint ledger. The two ship from one tag, so the module can
+# tell the second from the first and refuse before anything is deployed.
+#
+# This is what makes a pre-ledger rollback a plan error rather than something
+# an operator has to remember: rotation cannot be stood up over a broker that
+# records none of the credentials the rotator would be reading records for.
+run "rejects_a_release_from_before_the_rotator" {
+  command = plan
+
+  override_data {
+    target = data.github_release.this
+    values = {
+      assets = [
+        {
+          name                 = "index.js"
+          browser_download_url = "https://example.com/index.js"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 2
+          label                = ""
+          node_id              = "RA_test2"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/2"
+        },
+        {
+          name                 = "index_bg.wasm.base64"
+          browser_download_url = "https://example.com/index_bg.wasm.base64"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 3
+          label                = ""
+          node_id              = "RA_test3"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/3"
+        },
+        {
+          name                 = "SHA256SUMS"
+          browser_download_url = "https://example.com/SHA256SUMS"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 4
+          label                = ""
+          node_id              = "RA_test4"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/4"
+        },
+      ]
+    }
+  }
+
+  variables {
+    release_tag = "v0.23.2"
+    token_rotation = {
+      every                = "30m"
+      lifetime             = "7d"
+      slots                = { a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+      rotator_token_secret = { secret_store_id = "00000000000000000000000000000000", secret_name = "cloudflare-sts-rotator-token" }
+    }
+  }
+
+  expect_failures = [
+    data.http.rotator_index_js,
+    data.http.rotator_index_bg_wasm,
+  ]
+}
+
+# The same release is fine with rotation left unset: the broker alone is all
+# those assets were ever meant to carry.
+run "takes_a_release_from_before_the_rotator_without_rotation" {
+  command = plan
+
+  override_data {
+    target = data.github_release.this
+    values = {
+      assets = [
+        {
+          name                 = "index.js"
+          browser_download_url = "https://example.com/index.js"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 2
+          label                = ""
+          node_id              = "RA_test2"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/2"
+        },
+        {
+          name                 = "index_bg.wasm.base64"
+          browser_download_url = "https://example.com/index_bg.wasm.base64"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 3
+          label                = ""
+          node_id              = "RA_test3"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/3"
+        },
+        {
+          name                 = "SHA256SUMS"
+          browser_download_url = "https://example.com/SHA256SUMS"
+          content_type         = "application/octet-stream"
+          created_at           = "2026-10-02T00:00:00Z"
+          id                   = 4
+          label                = ""
+          node_id              = "RA_test4"
+          size                 = 1
+          updated_at           = "2026-10-02T00:00:00Z"
+          url                  = "https://api.github.com/repos/cf-contrib/cloudflare-sts/releases/assets/4"
+        },
+      ]
+    }
+  }
+
+  variables {
+    release_tag = "v0.23.2"
+  }
+
+  assert {
+    condition     = length(data.http.rotator_index_js) == 0 && length(cloudflare_workers_kv.ledger_epoch) == 0
+    error_message = "without token_rotation there should be no rotator download and no epoch key"
+  }
+}
+
 run "rejects_a_file_that_doesnt_match_sha256sums" {
   command = plan
 

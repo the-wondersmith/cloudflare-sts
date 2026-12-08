@@ -130,8 +130,22 @@ first flip onward. It warns with `rotation.slot_running_out` long before it
 matters.
 
 > [!IMPORTANT]
-> **If you roll the broker back to a release older than the ledger, delete the
-> key before upgrading again.**
+> **Rolling the broker back through Terraform is refused, not survived.** The
+> rotator and the mint ledger ship from one release tag, so a release old
+> enough to keep no ledger is also a release with no rotator in it. Point
+> `release_tag` at one with `token_rotation` set and the plan fails before
+> anything is deployed, naming the assets the release is missing. There is
+> nothing to remember and nothing to clean up, because the hazardous state is
+> never reached.
+>
+> **Deploying the broker outside Terraform is the case that stays yours.** A
+> `wrangler deploy`, a dashboard upload, or a local `worker_dir` build of an
+> older broker all put a pre-ledger broker under a live rotator, and the module
+> cannot see any of them. That broker records nothing while `ledger:epoch` sits
+> where it is, so re-upgrading finds a key old enough to look settled and the
+> rotator rolls while credentials minted during the rollback are still live —
+> and rolling kills them. If you have done that, delete the key before
+> upgrading again:
 >
 > ```sh
 > npx wrangler kv key delete --remote --namespace-id <the ledger namespace> ledger:epoch
@@ -140,18 +154,12 @@ matters.
 > `--remote` is not optional. Wrangler v4 made `--local` the default for every
 > `kv key` command, so without it this deletes a key in local storage, reports
 > success, and leaves production exactly as it was — which here means the
-> rotator still believes records it never kept.
->
-> `ledger:epoch` says "records have been complete since this time", and a
-> broker that predates the ledger records nothing while leaving the key where
-> it is. Re-upgrade and the key is old enough to look settled, so the rotator
-> rolls while credentials minted during the rollback are still live — and
-> rolling kills them. Deleting it restarts the 24-hour wait, which is what the
-> rollback actually cost.
+> rotator still believes records it never kept. Deleting it restarts the
+> 24-hour wait, which is what the rollback actually cost.
 >
 > The rotator cannot do this for you. It sees only what is in KV, and a broker
 > that writes nothing leaves nothing to tell apart from a broker nobody is
-> calling. Only whoever performed the rollback knows it happened.
+> calling. Only whoever deployed outside Terraform knows it happened.
 >
 > **Turning rotation off and on again needs none of this.** That case is the
 > same hazard — the broker stops recording the moment it loses the ledger

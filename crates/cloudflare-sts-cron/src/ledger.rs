@@ -67,15 +67,23 @@ const KIND: &str = "child";
 /// rotation destroys it and re-enabling starts from nothing. See
 /// `cloudflare_workers_kv.ledger_epoch`.
 ///
-/// Rolling the broker *back* to a release older than the ledger is not closed.
-/// That build mints without recording and leaves the key alone, so a later
+/// Rolling the broker *back* to a release older than the ledger is closed too,
+/// but a step further out: the rotator and the ledger ship from one release
+/// tag, so a release with no ledger has no rotator in it either, and the module
+/// refuses at plan time to stand this Worker up over one. See
+/// `local.rotator_in_release`. A rollback performed through Terraform is a plan
+/// error rather than a state anything has to recover from.
+///
+/// What remains is a broker deployed *outside* Terraform — `wrangler deploy`,
+/// the dashboard, a local build — which no amount of care here can see. That
+/// build mints without recording and leaves the key alone, so a later
 /// re-upgrade finds an epoch old enough to look settled while unrecorded
 /// credentials are still live. Nothing here can detect it: a broker that
 /// writes nothing is, from KV, indistinguishable from a broker nobody is
 /// calling — which is precisely the case the hourly cron write exists to
 /// serve, so the two cannot be told apart by waiting either. The remedy is out
-/// of band and documented in the README: delete `ledger:epoch` after a
-/// rollback, which restarts the wait.
+/// of band and documented in the README: delete `ledger:epoch` afterwards,
+/// which restarts the wait.
 ///
 /// A value this can't parse as a count of seconds — including the `unmarked`
 /// placeholder the module creates the key with — means the same as the key

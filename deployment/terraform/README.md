@@ -322,6 +322,14 @@ curl -fsSL https://github.com/cf-contrib/cloudflare-sts/releases/download/v0.23.
 
 Set `release_tag = "latest"` to track the newest release instead.
 
+With `token_rotation` set, `release_tag` must name a release that carries the
+rotator. The rotator and the broker's mint ledger ship from one tag, so a
+release without the rotator is also a broker that records none of the R2
+credentials it mints — and rotation reads exactly those records to decide when
+a slot is safe to roll. The module checks the release's assets by name and
+fails the plan if they aren't there, so rolling the broker back under a live
+rotator is refused rather than silently unsafe.
+
 Upgrading from 0.22: the Worker no longer has a signing key, so delete any
 `signing_key_secret` you passed and the secret it named, and drop `audience`
 from profiles (use `access` to reach an application behind Access). A provider
